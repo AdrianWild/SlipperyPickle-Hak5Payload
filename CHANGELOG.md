@@ -3,6 +3,81 @@
 All notable changes to this project are documented here. Versions use a date-stamped scheme:
 `vYYYYMMDD`, with `-rcN` for release candidates.
 
+## v20261128-rc5 — 2026-11-28
+
+### Changed (speed / feedback — results unchanged)
+- **Snapshots ~3× faster** (measured 8.6 s → 2.7 s on-device). The probed-SSID and access-point
+  lookups now read only the devices currently in view instead of the whole recon history (~7,600 and
+  ~10,500 rows → a few dozen). Verified byte-identical snapshot records against the old version.
+- **Progress spinners** for Probe, Read info, Take snapshot, Learn known here and Compare, using the
+  device's built-in spinner, so long operations no longer look stuck.
+- **Compare returns to the menu faster:** removed a fixed 1-second pause after the report and read
+  the result counts in one pass instead of ten helper processes.
+
+### Documentation
+- **README now lists every implemented research technique up front** ("Research implemented"
+  table: technique, paper, venue, where it is used), linking to `docs/PAPERS.md` for the partial /
+  not-feasible / background material. Fixed a malformed row in `docs/PAPERS.md`'s implemented table.
+
+## v20261128-rc4 — 2026-11-28
+
+### Changed
+- **Probe BT device moved from the main menu to the device-detail view.** While active mode is on,
+  opening a Bluetooth device's details (a `B` row in the radar) is followed by a small menu —
+  **Probe (ACTIVE - connects)** / **Back**, with Back pre-selected so a quick press never starts a
+  connection. With active mode off nothing extra appears. Tags keep their own menu (Find / Ring /
+  Read info); Wi-Fi rows have no probe. The main menu now holds only the core items.
+
+## v20261128-rc3 — 2026-11-28
+
+### Changed
+- **Tag tools removed from the main menu.** Tag actions (Find / Ring / Read info) now live only on a
+  tracker tag's device-detail view (radar → select → pick a `T` row), where they apply to the tag
+  you're looking at. The main menu is back to its core items.
+
+## v20261128-rc2 — 2026-11-28
+
+### Added
+- **Tag tools from the device-detail view.** Opening the details of a tracker tag (`T`) in the radar
+  now leads straight into its tag actions — Find (proximity), Ring, Read info — with Back returning
+  to the device list. Non-tag devices are unchanged. The per-tag action menu is now one shared
+  function used by both this view and the main-menu Tag tools.
+
+### Fixed
+- **"ACTIVE mode is OFF" could appear even with active mode on.** The tag action menu used
+  `test && action || message`, so a Ring/Read info attempt that failed also showed the off message.
+  Replaced with a proper if/else.
+
+## v20261128-rc1 — 2026-11-28
+
+### Changed
+- **Learned known devices are now hidden from the live view too**, not just from Compare: the live
+  radar list, device picker, Probe and Tag tools all skip them, and the radar header shows
+  `(N known hidden)`. Controlled by the new `hideKnownLive` setting (default `true`).
+- **Learn known here now captures every present device**, including randomized-MAC devices with no
+  name: alongside the stable tokens (hostname / BLE name / non-random MAC) it records each device's
+  raw MAC (`R:`). Such a device stays hidden until it rotates to a new MAC. Compare honours `R:`
+  entries as well, so the live view and the report agree.
+
+### Fixed
+- **Learn known here printed the whole known list to the screen and never de-duplicated it.** The
+  dedupe used `sort -o`, which this busybox `sort` ignores (it printed instead of writing). Now
+  sorts to a temp file and moves it into place; re-learning adds no duplicates.
+
+## v20261127-rc1 — 2026-11-27
+
+### Changed (polish — no behavioural change)
+- **Faster cold start.** The collector's one-time OUI vendor-table load (~40k lines) now splits on
+  a fixed tab field instead of a per-line regex — measured ~30% faster on-device (same 40,555
+  entries, byte-identical vendor values verified). This is the delay before devices first appear.
+- **`makeBar` input guard hardened.** Now accepts only a signed integer (`^-?[0-9]+$`); previously an
+  all-dashes string could slip past the guard into the arithmetic. (Unreachable in practice — callers
+  only pass numeric RSSI — but now correct regardless.)
+- **Correlation engine readability.** Every distinctive variable/array/function in the `cmpAwk`
+  correlator was renamed to a descriptive name (`par`→`parent`, `uni`→`union`, `ev_*`→`key*`,
+  `R_*`→`dev*`, `warr/barr`→`wifiRoots/btRoots`, `cnt`→`rootSnaps`, …); idiomatic short loop indices
+  are kept. Output protocol and logic unchanged — verified by the 41-assertion QA suite on-device.
+
 ## v20261126-rc2 — 2026-11-26
 
 ### Added — tag interaction suite ("Tag tools")

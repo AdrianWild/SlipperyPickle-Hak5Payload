@@ -12,7 +12,7 @@ collect and passively sniffs the air. It does not transmit to or connect to any 
 device unless you explicitly enable active mode (see [Passive vs. active](#passive-vs-active)).
 It takes up to 10 seconds to start populating identifiers.
 
-> **Version:** `v20261126-rc2` (release candidate)
+> **Version:** `v20261128-rc5` (release candidate)
 
 ---
 
@@ -56,7 +56,7 @@ as groundwork for AntiHunter.
   are flagged live on the radar with a **`T`** (instead of `B`) and labelled with the tag type, and
   Compare lists the ones that recur across snapshots (tags away from their owner first). Rules follow
   the AirGuard research app.
-- **Tag tools** — pick a tracker in view and act on it:
+- **Tag tools** — open a tracker tag's details in the radar (a `T` row) and act on it:
   - **Find (proximity)** — *passive.* A getting-warmer/colder RSSI meter to physically walk a tag
     down; works even on a tag whose speaker has been disabled, where ringing can't help.
   - **Ring** *(active, opt-in)* — for a tag **separated from its owner** (the state a planted tag is
@@ -70,12 +70,43 @@ as groundwork for AntiHunter.
 - **Dwell & history** — Compare shows how long each identity was present this session (dwell) and
   how many sessions it has been seen across (cross-session memory, auto-expiring after `histDays`).
 - **Known-device filtering** — mark your own/authorised devices (one menu press captures everything
-  currently around you) so they are hidden from results, leaving only the unknowns.
+  currently around you) so they are hidden from the live radar, device picker, tag actions and
+  Compare, leaving only the unknowns. The radar header shows how many are hidden.
 - **Device detail** — per-device identifiers for manual analysis, including the 802.11 sequence
   number for confirming a MAC rotation by eye.
 
-Every correlation signal is drawn from published academic research. See
-**[docs/PAPERS.md](docs/PAPERS.md)** for the full table of what is implemented, what is not, and why.
+Every correlation signal is drawn from published academic research — see
+[Research implemented](#research-implemented) below.
+
+---
+
+## Research implemented
+
+Each technique below is implemented in `payload.sh` and grounded in the cited work. *Stage* refers to
+the [three-stage architecture](#how-it-works-three-stages): 1 = passive database enrichment,
+2 = passive 802.11 sniff, 3 = active and opt-in (behind `activeFp`).
+
+| # | Technique | Paper | Venue | Where SlipperyPickle uses it |
+|--:|-----------|-------|-------|------------------------------|
+| 1 | Probed-SSID (PNL) linking | Martin et al., *A Study of MAC Address Randomization in Mobile Devices and When It Fails* | PoPETs 2017 · [arXiv:1703.02874](https://arxiv.org/abs/1703.02874) | Stage 1 + Compare — devices probing the same *uncommon* SSID set are linked across rotated MACs |
+| 2 | 802.11 Information-Element fingerprint | Vanhoef et al., *Why MAC Address Randomization is not Enough* | ACM AsiaCCS 2016 | Stage 2 — per-device fingerprint from probe-request IEs, stable across MAC rotation |
+| 3 | 802.11 sequence number | Vanhoef et al. (as above) | ACM AsiaCCS 2016 | Stage 2 — captured and shown in device detail for manual rotation confirmation (not auto-merged) |
+| 4 | IE-fingerprint rarity rule | Probe-request fingerprinting studies | arXiv:2412.10548, 2408.01578, 2507.02478 (2024–25) | Compare — a fingerprint links identities only when rare (`fpCommon`), since same-model phones share IEs |
+| 5 | BLE randomized-address flag / stable-MAC identity | Becker et al., *Tracking Anonymized Bluetooth Devices* | PoPETs 2019 | Stage 1 — public/static Bluetooth addresses are treated as stable identities |
+| 6 | Apple Continuity decoding | Martin et al., *Handoff All Your Privacy – A Review of Apple's BLE Continuity Protocol* | PoPETs 2019 | Stage 1 — Find My / Nearby / AirPods / Handoff / AirDrop / iBeacon → device type + OS family |
+| 7 | Extended Continuity artifacts *(partial)* | Celosia & Cunche, *Discontinued Privacy: Personal Data Leaks in Apple BLE Continuity Protocols* | PoPETs 2020 | Stage 1 — informs the Continuity type decoding |
+| 8 | Advertised service-UUID identification | Zuo, Wen, Lin & Zhang, *Automatic Fingerprinting of Vulnerable BLE IoT Devices with Static UUIDs from Mobile Apps* | ACM CCS 2019 · DOI 10.1145/3319535.3354240 | Stage 1 — service UUIDs identify device types without connecting (e.g. Xiaomi MIoT `0xFE95`) |
+| 9 | Vendor / OS identification | Bluetooth SIG Assigned Numbers; IEEE OUI registry; Huawei CloudCampus & HarmonyOS docs | — | Stage 1 — company IDs / OUIs label devices and gate correlation (never a match key) |
+| 10 | Tracker-tag detection | Heinrich, Bittner & Hollick, *AirGuard – Protecting Android Users From Stalking Attacks By Apple Find My Devices* | [arXiv:2202.11813](https://arxiv.org/abs/2202.11813) (2022) · [code](https://github.com/seemoo-lab/AirGuard) | Stage 1 + radar `T` + Compare — AirTag / Find My / SmartTag / Tile / Chipolo / Pebblebee / Google FMDN byte rules, incl. "separated from owner" |
+| 11 | Standard tracker advertisement (DULT) | Ledvina et al. (Apple & Google), *Detecting Unwanted Location Trackers* | IETF Internet-Draft · [draft-ledvina-apple-google-unwanted-trackers](https://datatracker.ietf.org/doc/html/draft-ledvina-apple-google-unwanted-trackers-03) | Stage 1 — tags advertising service data `0xFCB2` are labelled `DULT-tag` |
+| 12 | Persistence-based tag detection | Briggs & Geeng, *BLE-Doubt: Smartphone-Based Detection of Malicious Bluetooth Trackers* | IEEE SafeThings 2022 | Compare — flags tags / devices that persist across separated snapshots |
+| 13 | Cross-radio Wi-Fi ↔ Bluetooth co-presence | Longo, Redondi & Cesana, *Pairing Wi-Fi and Bluetooth MAC Addresses Through Passive Packet Capture* | Med-Hoc-Net 2018 | Compare — low-confidence pairing of one device's two radios by RSSI co-presence |
+| 14 | GATT service-UUID fingerprint | Celosia & Cunche, *Fingerprinting BLE Devices Based on the Generic Attribute Profile* | ACM IoT S&P 2019 · DOI 10.1145/3338507.3358617 | Stage 3 — **Probe** on a Bluetooth device's detail view |
+| 15 | Non-owner "play sound" (ring a tag) | AirGuard (as #10); Roth, Freyer, Hollick & Classen, *AirTag of the Clones: Shenanigans with Liberated Item Finders*; DULT draft (as #11) | WOOT 2022 | Stage 3 — **Ring** on a tag's detail view, for tags separated from their owner |
+
+**Further reading** in [docs/PAPERS.md](docs/PAPERS.md): techniques that are only partially used or
+deliberately constrained, techniques that are not feasible on this hardware (and why), Find My /
+Offline Finding security research, and related background.
 
 ---
 
@@ -85,7 +116,7 @@ Every correlation signal is drawn from published academic research. See
 |------:|------|--------------|
 | **1** | passive, zero-contention | Reads the Pineapple's `recon.db` (Wi-Fi) and `blue5.db` (Bluetooth) and enriches each device: probed-SSID list (PNL), BLE randomized-address flag, device type decoded from manufacturer/service data, DHCP hostname. |
 | **2** | passive sniff | A background `tcpdump` on the live monitor interface builds a per-MAC **802.11 Information-Element fingerprint** (stable across MAC rotation) and records the **802.11 sequence number**. |
-| **3** | **active, opt-in (off by default)** | Connects to one chosen BLE device and reads its GATT Device Information + enumerates its service UUIDs (a GATT-profile fingerprint). Intrusive — see below. |
+| **3** | **active, opt-in (off by default)** | From a Bluetooth device's detail view, connects to that device and reads its GATT Device Information + enumerates its service UUIDs (a GATT-profile fingerprint). Intrusive — see below. |
 
 Full design details: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
@@ -126,10 +157,10 @@ activeFp=false   # default: PASSIVE fingerprinting only
 ```
 
 - `activeFp=false` (default): Stages 1–2 only. The tool only reads databases and passively
-  listens. It does not transmit to or connect to any device. The Stage 3 probe item is hidden.
-- `activeFp=true`: unlocks active techniques (today: the Stage 3 GATT probe, and Tag tools' **Ring**
+  listens. It does not transmit to or connect to any device; no Probe / Ring / Read info runs.
+- `activeFp=true`: unlocks active techniques (today: the Stage 3 GATT probe, and a tag's **Ring**
   and **Read info**; the same flag gates any future active module). Active techniques connect to /
-  transmit at a nearby device, may alert it, and contend with the Bluetooth daemon. (Tag tools'
+  transmit at a nearby device, may alert it, and contend with the Bluetooth daemon. (A tag's
   **Find** proximity meter is passive and works without active mode.)
 
 The launch banner shows the mode you start in, and the menu's `Active mode:` item shows the
@@ -193,6 +224,7 @@ touch:
 | `rssiTol` | `10` | dBm tolerance for cross-radio co-presence. |
 | `liveIe` | `true` | Enable the Stage 2 passive 802.11 fingerprint sniff. |
 | `histDays` | `14` | Cross-session history forgets an identity not seen for this many days (auto-expiry). |
+| `hideKnownLive` | `true` | Also hide learned known devices from the live radar, device picker and tag actions (Compare always hides them). `false` shows everything live. |
 
 The **known-devices list** and **cross-session history** persist in `loot/slipperypickle/known.txt`
 and `history.txt`. Populate the known list with **Learn known here**; wipe either store with

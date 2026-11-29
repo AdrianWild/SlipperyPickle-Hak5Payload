@@ -42,17 +42,16 @@ The menu is a single scrollable list titled **Main Menu**. If the list is taller
 | Start scan | Open the live radar (continuously refreshing device list). |
 | Take snapshot | Freeze and enrich the current device set, then clear the list. |
 | Compare snapshots | Correlate identities across all snapshots and produce the report. |
-| Tag tools (find/ring/info) | Pick a tracker tag in view, then: **Find** (passive proximity meter), **Ring** (active — make it chirp), or **Read info** (active — read its GATT/DULT info). See *Tag tools* below. |
-| Learn known here | Add every device currently around you to the known/authorised list, so they are hidden from Compare. No MAC typing. |
+| Learn known here | Add every device currently around you to the known/authorised list, so they are hidden from the live radar, device picker, tag actions and Compare. No MAC typing. Devices with a randomized MAC and no name stay hidden until they rotate to a new MAC. |
 | Clear saved data | Wipe the cross-session history or the known-devices list (pick which). |
 | Stop & exit | Clean up and quit. |
 | Active mode: OFF / ON | Toggle active (Stage 3) fingerprinting for this session. The label shows the current state; enabling it asks for confirmation. |
-| Probe BT device (ACTIVE!) | *Only shown while active mode is ON* — Stage 3 GATT probe. |
 
 In the live radar: the back control returns to the menu; the select control opens the **device
 detail** view for a highlighted device. Each row's radio flag is **`W`** (Wi-Fi), **`B`**
 (Bluetooth), or **`T`** (a Bluetooth tracker tag — AirTag, SmartTag, …), with the tag type shown
-as its label.
+as its label. When you open the details of a **`T`** device, closing the details takes you straight
+into its tag tools (Find / Ring / Read info); **Back** returns to the device list.
 
 ## A typical run
 
@@ -97,8 +96,8 @@ Select a device in the radar to see its identifiers:
 
 ## Tag tools
 
-Pick **Tag tools** from the menu to see the tracker tags currently in view, choose one, then pick
-an action:
+In the radar, press the select control, pick a tracker tag (a **`T`** row) and close its details;
+the tag tools menu appears with these actions:
 
 - **Find (proximity)** — *passive, always available.* Shows a live getting-warmer/colder RSSI meter
   for that one tag, read from the passive feed (no connection). Walk around: `<<< WARMER` means you
@@ -116,12 +115,14 @@ an action:
 
 ## Stage 3 (active) — the GATT probe
 
-With `activeFp=true`, **Probe BT device (ACTIVE!)** appears: it connects to one BLE device you select
-and reads its GATT device information and service UUIDs.
+With `activeFp=true`, opening a Bluetooth device's details from the radar (a **`B`** row) is followed
+by a small menu with **Probe (ACTIVE - connects)** and **Back** (Back is pre-selected). Probe connects
+to that device and reads its GATT device information and service UUIDs. With active mode off, the
+details screen just returns to the device list.
 
-Active actions (the probe, and Tag tools' Ring / Read info) are intrusive: they open a connection to
+Active actions (the probe, and a tag's Ring / Read info) are intrusive: they open a connection to
 the device, may be noticeable to it, and contend with the Bluetooth daemon. That is why they stay off
-behind the `activeFp` switch. Tag tools' **Find** is passive and needs no active mode.
+behind the `activeFp` switch. A tag's **Find** is passive and needs no active mode.
 
 ## Tuning
 

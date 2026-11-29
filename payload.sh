@@ -1,7 +1,7 @@
 #!/bin/bash
 # Title: SlipperyPickle
 # Author: SlipperyPickle contributors
-# Version: 20261126-rc2
+# Version: 20261128-rc5
 # Category: reconnaissance/fingerprinting
 # Platform: WiFi Pineapple
 #
@@ -109,8 +109,8 @@
 #     UUIDs - the GATT-profile fingerprint that is stable across address rotation
 #     (Celosia 2019). This is ACTIVE and INTRUSIVE: it connects to that device, can alert
 #     it, and contends with blue5 for hci0. It is gated behind the master activeFp switch
-#     (default false = passive only); the "Probe BT device" item only appears while ACTIVE
-#     mode is on.
+#     (default false = passive only); while ACTIVE mode is on, a Bluetooth device's detail
+#     view (radar -> GREEN -> pick a B row) offers "Probe".
 #
 #   PASSIVE vs ACTIVE: the master switch is  activeFp . It defaults to false, so out of the
 #   box SlipperyPickle is PASSIVE-ONLY (Stages 1-2: read DBs + sniff, never transmit). Flip it
@@ -122,8 +122,10 @@
 # CONTROLS (pop-up menu + live radar)
 #   Main Menu (one scrollable list - scroll down for items below the screen):
 #     Start scan | Take snapshot | Compare snapshots | Learn known here | Clear saved data |
-#     Stop & exit | Active mode: OFF/ON (toggle) | Probe BT device (ACTIVE, only when active mode is on)
-#   In the live radar:  RED = back to menu    GREEN = device identifiers for a picked MAC
+#     Stop & exit | Active mode: OFF/ON (toggle)
+#   In the live radar:  RED = back to menu    GREEN = device identifiers for a picked MAC; after
+#     the details, a tag (T) offers Find / Ring / Read info and, in ACTIVE mode, a Bluetooth
+#     device (B) offers Probe.
 #
 # LED: Blue=idle  Amber=processing/compare  Green=ok/snapshot  Red=recurring-device hit/err
 #
@@ -131,7 +133,7 @@
 # ============================================================
 # CONFIG
 # ============================================================
-version="20261126-rc2"               # shown on the radar's top line so you can see which build is live
+version="20261128-rc5"               # shown on the radar's top line so you can see which build is live
 baseDir="/root/loot/slipperypickle"
 # --- Live radar (read recon.db + blue5.db) ---
 liveWifi=true              # include WiFi devices from recon.db (needs PineAP Recon running)
@@ -152,6 +154,8 @@ fpCommon=4                 # IE fingerprint: one shared by > this many identitie
                            #   model/OS build, not one device, so it does not merge them. Raise it
                            #   to link heavy MAC-rotators more; lower it to avoid merging look-alikes.
 xcorrCap=8                 # max cross-radio candidate pairs reported (ranked tightest-RSSI first)
+hideKnownLive=true         # also hide learned known/authorised devices from the live radar list,
+                           #   device picker and tag actions (Compare always hides them). false = show all.
 histDays=14                # cross-session history: forget an identity not seen for this many days
                            #   (auto-expiry keeps the store bounded + old bystander data from lingering)
 liveIe=true                # Stage 2: passive 802.11 IE fingerprint from the live monitor iface (anti-randomization)
@@ -209,13 +213,14 @@ trap cleanup EXIT INT TERM
 
 # RSSI (dBm) -> 10-char signal bar, like the RECON view. -30=strong .. -90=weak
 makeBar() {
-    local sig=$1 s r
-    case "$sig" in ''|*[!0-9-]*) echo "----------"; return ;; esac
-    s=$(( (sig + 90) / 6 )); [ "$s" -lt 1 ] && s=1; [ "$s" -gt 10 ] && s=10
-    r=$((10 - s))
+    local sig=$1 fill empty
+    # accept only a signed integer (rejects "", "-", "--", non-numeric), else a flat bar
+    [[ "$sig" =~ ^-?[0-9]+$ ]] || { echo "----------"; return; }
+    fill=$(( (sig + 90) / 6 )); [ "$fill" -lt 1 ] && fill=1; [ "$fill" -gt 10 ] && fill=10
+    empty=$((10 - fill))                 # fill = filled '#' segments, empty = trailing '.' segments
     # width 0 still prints one '0', so only emit each segment when its count > 0
-    [ "$s" -gt 0 ] && printf '%0*d' "$s" 0 | tr '0' '#'
-    [ "$r" -gt 0 ] && printf '%0*d' "$r" 0 | tr '0' '.'
+    [ "$fill" -gt 0 ]  && printf '%0*d' "$fill" 0  | tr '0' '#'
+    [ "$empty" -gt 0 ] && printf '%0*d' "$empty" 0 | tr '0' '.'
 }
 
 # ============================================================
@@ -291,21 +296,58 @@ bgFpcap() {
 }
 
 # Current live set: latest per MAC within stale secs, strongest first -> RSSI|MAC|LABEL
-bandStats() {
+# Current live set: the latest observation per MAC within `stale` seconds, with known/authorised
+# devices removed when hideKnownLive=true. Prints full obs rows, then ONE trailer line
+# "#HIDDEN|<count>". Shared by the radar list, the header stats and every device picker, so they
+# all agree on what is hidden. A device is "known" if ANY of its identifiers is in $knownFile:
+#   R:<mac>  raw MAC captured by "Learn known here" (covers randomized-MAC devices until they rotate)
+#   M:<mac>  stable (non-random) MAC        B:<company>:<name>  BLE company + advertised name
+#   H:<host> DHCP hostname (looked up from the leases file by MAC)
+liveLatest() {
     local now cutoff; now=$(date +%s); cutoff=$((now - stale))
     awk -F'|' -v cut="$cutoff" '$1+0 >= cut && $2!="" {print}' "$obs" \
       | sort -t'|' -k2,2 -k1,1nr \
-      | awk -F'|' '!seen[$2]++ { s=$4; f=$8+0; t++; if(s=="BLE"||s=="BTC")b++; else if(f>=5925)g6++; else if(f>=5000)g5++; else g24++ } END{ if(t==0){printf "0 dev"} else {printf "%d dev  2.4:%d%% 5:%d%% 6:%d%% BT:%d%%", t, g24*100/t, g5*100/t, g6*100/t, b*100/t} }'
+      | awk -F'|' -v knownList="$knownFile" -v leaseFile="$leases" -v hideKnown="$hideKnownLive" '
+          BEGIN{
+            if(hideKnown=="true"){
+              while((getline line < knownList) > 0) if(line!="") known[line]=1
+              close(knownList)
+              # leases: "<expiry> <mac> <ip> <hostname> ..." -> hostname by (uppercase) MAC
+              while((getline line < leaseFile) > 0){
+                nf=split(line, lease, " ")
+                if(nf>=4 && lease[4]!="*") hostOf[toupper(lease[2])]=tolower(lease[4])
+              }
+              close(leaseFile)
+            }
+          }
+          !seen[$2]++ {
+            if(hideKnown=="true"){
+              mac=$2
+              if((("R:" mac) in known) || (("M:" mac) in known) ||
+                 ($6!="" && $7!="" && (("B:" $6 ":" tolower($7)) in known)) ||
+                 ((mac in hostOf) && (("H:" hostOf[mac]) in known))){ hidden++; next }
+            }
+            print
+          }
+          END{ print "#HIDDEN|" hidden+0 }'
+}
+
+bandStats() {
+    liveLatest | awk -F'|' '
+        /^#HIDDEN/ { hidden=$2+0; next }
+        { src=$4; freq=$8+0; total++
+          if(src=="BLE"||src=="BTC") bt++; else if(freq>=5925) g6++; else if(freq>=5000) g5++; else g24++ }
+        END{ if(total==0) printf "0 dev"
+             else printf "%d dev  2.4:%d%% 5:%d%% 6:%d%% BT:%d%%", total, g24*100/total, g5*100/total, g6*100/total, bt*100/total
+             if(hidden>0) printf "  (%d known hidden)", hidden }'
 }
 
 liveSnapshotRows() {
-    local now cutoff; now=$(date +%s); cutoff=$((now - stale))
-    # busybox-safe: filter fresh -> dedup latest-per-MAC -> sort strongest first.
-    # Uses a fixed-width key so plain 'sort -r' orders numerically (busybox 'sort -n' on
+    # busybox-safe: fresh latest-per-MAC with known devices removed (liveLatest) -> sort strongest
+    # first. Uses a fixed-width key so plain 'sort -r' orders numerically (busybox 'sort -n' on
     # variable-length negatives sorts lexically = jumbled).
-    awk -F'|' -v cut="$cutoff" '$1+0 >= cut && $2!="" {print}' "$obs" \
-      | sort -t'|' -k2,2 -k1,1nr \
-      | awk -F'|' '!seen[$2]++ {
+    liveLatest \
+      | awk -F'|' '/^#/ { next } {
             r=$3; if(r !~ /^-[0-9]+$/) r=-120;
             k=200+r; if(k<0)k=0; if(k>200)k=200;
             lbl=$5; if($6!="")lbl=$6; if($7!="")lbl=$7; if(lbl==""||lbl=="?")lbl="Unknown";
@@ -389,10 +431,10 @@ buildRecords() {
     # on screen and written to warnings.txt so the Compare report can say what was missing.
     local q
     if [ "$liveWifi" = true ]; then
-        if q=$(reconQuery "SELECT upper(w.mac), replace(group_concat(DISTINCT CAST(s.ssid AS TEXT)),'|','/') FROM ssid s CROSS JOIN wifi_device w ON s.wifi_device=w.hash WHERE s.type IN (4,5) AND CAST(s.ssid AS TEXT)<>'' GROUP BY w.mac;"); then
+        if q=$(reconQuery "SELECT upper(w.mac), replace(group_concat(DISTINCT CAST(s.ssid AS TEXT)),'|','/') FROM ssid s CROSS JOIN wifi_device w ON s.wifi_device=w.hash WHERE s.type IN (4,5) AND CAST(s.ssid AS TEXT)<>'' AND w.mac IN (SELECT mac FROM wifi_device WHERE time>=$cutoff) GROUP BY w.mac;"); then
             printf '%s\n' "$q" | awk -F'|' '{k=toupper($1); gsub(/:/,"",k); g=$2; gsub(/,/,";",g); if(g!="") print "P\t" k "\t" g}' > "$pnl"
         else warn="$warn probed-SSID lists;"; fi
-        if q=$(reconQuery "SELECT DISTINCT upper(replace(bssid,':','')) FROM ssid WHERE type=8 AND bssid IS NOT NULL AND bssid<>'';"); then
+        if q=$(reconQuery "SELECT DISTINCT upper(replace(bssid,':','')) FROM ssid WHERE type=8 AND bssid IS NOT NULL AND bssid<>'' AND upper(bssid) IN (SELECT upper(mac) FROM wifi_device WHERE time>=$cutoff);"); then
             printf '%s\n' "$q" | awk '$1!=""{print "A\t" $1}' >> "$pnl"
         else warn="$warn access-point flags;"; fi
     fi
@@ -414,7 +456,9 @@ buildRecords() {
 snapshotAndClear() {
     snapCount=$((snapCount+1))
     out=$(printf '%s/snap_%02d.raw' "$sessionDir" "$snapCount")
+    local spinId; spinId=$(START_SPINNER "Taking snapshot #$snapCount..." 2>/dev/null)
     buildRecords "$out"
+    [ -n "$spinId" ] && STOP_SPINNER "$spinId" 2>/dev/null
     local c; c=$(wc -l < "$out")
     : > "$obs"
     LED GREEN; vibrate 1
@@ -425,25 +469,34 @@ snapshotAndClear() {
     fi
 }
 
-# Add every currently-present device's strong identity tokens (hostname / BLE name / stable MAC)
-# to the known-devices file so they are hidden from Compare. Pointer-driven - no MAC typing - and
-# does NOT take a snapshot or clear the live list. Token format matches the correlation engine.
+# Add every currently-present device to the known-devices file so it is hidden from Compare and
+# (with hideKnownLive=true) from the live radar list, device picker and tag actions. Pointer-driven -
+# no MAC typing - and does NOT take a snapshot or clear the live list. Per device it records its
+# stable identity tokens (H: hostname / B: BLE company+name / M: non-random MAC - these survive MAC
+# rotation and match the correlation engine) plus its raw MAC (R:) so randomized-MAC devices with no
+# name are hidden too, until they rotate to a new address.
 learnKnown() {
     LED AMBER; LOG blue "Learning current devices as known/authorized..."
-    local tmp="/tmp/sp_learn.$$" before after
+    local tmp="/tmp/sp_learn.$$" deviceCount before after
     before=$([ -f "$knownFile" ] && wc -l < "$knownFile" || echo 0)
+    local spinId; spinId=$(START_SPINNER "Learning devices around you..." 2>/dev/null)
     buildRecords "$tmp"
+    [ -n "$spinId" ] && STOP_SPINNER "$spinId" 2>/dev/null
+    deviceCount=$(wc -l < "$tmp")
     awk -F'|' '{ mac=$2; rnd=$3; bleco=$7; blen=$8; host=$10
         if(host!="" && host!="*") print "H:" tolower(host)
         if(bleco!="" && blen!="")  print "B:" bleco ":" tolower(blen)
-        if(mac!="" && rnd=="0")     print "M:" mac }' "$tmp" >> "$knownFile" 2>/dev/null
+        if(mac!="" && rnd=="0")     print "M:" mac
+        if(mac!="")                 print "R:" mac }' "$tmp" >> "$knownFile" 2>/dev/null
     rm -f "$tmp"
-    [ -f "$knownFile" ] && sort -u "$knownFile" -o "$knownFile" 2>/dev/null
+    # dedupe in place via a temp file (this busybox sort does not honor -o: it just prints)
+    [ -f "$knownFile" ] && sort -u "$knownFile" > "$knownFile.tmp" 2>/dev/null && mv "$knownFile.tmp" "$knownFile"
     after=$(wc -l < "$knownFile" 2>/dev/null)
     LED GREEN; vibrate 1
-    PROMPT "Known devices: ${before:-0} -> ${after:-0} identities.
-They are now hidden from Compare results.
-(Only devices with a stable identity - hostname, BLE name, or non-random MAC - can be learned.)"
+    PROMPT "Learned ${deviceCount:-0} devices as known (${before:-0} -> ${after:-0} entries).
+They are now hidden from the live list and from Compare.
+(A device with a randomized MAC and no name stays hidden only until it rotates to a new MAC.
+Undo with Clear saved data -> Known-devices list.)"
 }
 
 # Clear persistent data (pointer-driven, with confirm). Covers both the cross-session history
@@ -464,6 +517,7 @@ doCompare() {
         sleep 1; LED BLUE; return
     fi
     LED AMBER; LOG blue "Correlating identities across $snapCount snapshots..."
+    local spinId; spinId=$(START_SPINNER "Comparing $snapCount snapshots..." 2>/dev/null)
     local report="$sessionDir/identities_$(date +%H%M%S).txt"
 
     # Merge all snapshots, tag each record with its snapshot index.
@@ -486,11 +540,7 @@ doCompare() {
         -f "$cmpAwk" "$master" > "${master}.out"
 
     local flagged xcount tcount tsep kcount TAB; TAB=$(printf '\t')
-    flagged=$(grep -m1 '^FLAGGED' "${master}.out" | awk '{print $2}')
-    xcount=$(grep -m1 '^CROSS' "${master}.out" | awk '{print $2}')
-    tcount=$(grep -m1 '^TRACKERS' "${master}.out" | awk '{print $2}')
-    tsep=$(grep -m1 '^TRACKERS' "${master}.out" | awk '{print $3}')
-    kcount=$(grep -m1 '^KNOWN' "${master}.out" | awk '{print $2}')
+    read -r flagged xcount tcount tsep kcount < <(awk '$1=="FLAGGED"{f=$2} $1=="CROSS"{x=$2} $1=="TRACKERS"{t=$2; s=$3} $1=="KNOWN"{k=$2} END{print f+0, x+0, t+0, s+0, k+0}' "${master}.out")
     {
         echo "=== SlipperyPickle identity correlation ==="
         echo "Session   : $sessionDir"
@@ -563,6 +613,7 @@ doCompare() {
     ' "${master}.tok" > "${histFile}.new" 2>/dev/null && mv "${histFile}.new" "$histFile"
     rm -f "$master" "${master}.out" "${master}.tok"
 
+    [ -n "$spinId" ] && STOP_SPINNER "$spinId" 2>/dev/null
     if [ "${tsep:-0}" -gt 0 ]; then
         LED RED; vibrate 3
         ALERT "SlipperyPickle: $tsep tracker tag(s) away from owner, recurring" "$(head -n 30 "$report")"
@@ -582,7 +633,7 @@ $report"
     fi
     LOG green "Report: $report"
     PROMPT "$(cat "$report")"
-    sleep 1; LED BLUE
+    LED BLUE
 }
 
 # ============================================================
@@ -679,25 +730,31 @@ $info$xtra$wifiExtra"
 
 # Device picker (pop-up list). GREEN opens identifiers, RED backs out.
 deviceBrowser() {
-    local rows=() macs=() sig mac src lbl pick tag i selMac
+    local rows=() macs=() srcs=() lbls=() sig mac src lbl pick tag i selMac selSrc selLbl
     while IFS='|' read -r sig mac src lbl; do
         [ -z "$mac" ] && continue
         [ "$sig" -gt -200 ] 2>/dev/null || sig="--"
         case "$src" in WIFI*|PINEAP*) tag=W;; TAG*) tag=T;; BLE*|BTC*) tag=B;; *) tag="?";; esac
-        macs+=("$mac")                          # keep full MAC for the detail lookup
+        macs+=("$mac"); srcs+=("$src"); lbls+=("$lbl")   # full MAC + type for the detail view
         rows+=("$(printf '%4s %s %s %s' "$sig" "$tag" "${mac: -8}" "${lbl:0:12}")")
     done < <(liveSnapshotRows)
     if [ ${#rows[@]} -eq 0 ]; then PROMPT "No devices seen yet.
 Let it scan a few seconds, then try again."; return; fi
     while true; do
         pick=$(LIST_PICKER "Devices (GREEN=view RED=back)" "${rows[@]}" "${rows[0]}") || return
-        # map the chosen compact row back to its full MAC
-        selMac=""; i=0
+        # map the chosen compact row back to its full MAC / type / label
+        selMac=""; selSrc=""; selLbl=""; i=0
         while [ $i -lt ${#rows[@]} ]; do
-            [ "${rows[$i]}" = "$pick" ] && { selMac="${macs[$i]}"; break; }
+            [ "${rows[$i]}" = "$pick" ] && { selMac="${macs[$i]}"; selSrc="${srcs[$i]}"; selLbl="${lbls[$i]}"; break; }
             i=$((i+1))
         done
-        [ -n "$selMac" ] && showDeviceDetailLive "$selMac"
+        [ -n "$selMac" ] || continue
+        showDeviceDetailLive "$selMac"
+        # After the details, offer the actions that fit this device type:
+        case "$selSrc" in
+            TAG*)      tagActions "$selMac" "$selLbl" ;;                 # tracker tag: Find / Ring / Read info
+            BLE*|BTC*) [ "$activeFp" = true ] && btActions "$selMac" ;;  # BT device: GATT probe (active only)
+        esac
     done
 }
 
@@ -741,26 +798,17 @@ gattServices() {  # mac -> space-joined primary service UUIDs (GATT fingerprint,
     timeout 10 gatttool -b "$1" --primary 2>/dev/null \
       | sed -n 's/.*uuid: *//p' | tr 'A-F' 'a-f' | tr '\n' ' '
 }
-gattProbe() {
-    [ "$activeFp" = true ] || { PROMPT "ACTIVE fingerprinting is OFF (passive-only mode).
-Set activeFp=true in config to enable.
-(ACTIVE: connects to that device, may alert it, contends with blue5.)"; return; }
+# Stage 3 probe of ONE Bluetooth device, opened from its device-detail view (active mode only).
+probeDevice() {   # mac
+    local mac="$1" name man mod fw svc spinId
     command -v gatttool >/dev/null 2>&1 || { PROMPT "gatttool not present."; return; }
-    local rows=() macs=() sig mac src lbl pick i selMac name man mod fw svc
-    while IFS='|' read -r sig mac src lbl; do
-        case "$src" in BLE*|BTC*|TAG*) ;; *) continue;; esac
-        [ -z "$mac" ] && continue
-        macs+=("$mac"); rows+=("$(printf '%4s B %s %s' "$sig" "${mac: -8}" "${lbl:0:12}")")
-    done < <(liveSnapshotRows)
-    [ ${#rows[@]} -eq 0 ] && { PROMPT "No BLE devices in view."; return; }
-    pick=$(LIST_PICKER "ACTIVE probe - CONNECTS. GREEN=go RED=back" "${rows[@]}" "${rows[0]}") || return
-    selMac=""; i=0; while [ $i -lt ${#rows[@]} ]; do [ "${rows[$i]}" = "$pick" ] && { selMac="${macs[$i]}"; break; }; i=$((i+1)); done
-    [ -n "$selMac" ] || return
-    LED AMBER; LOG yellow "ACTIVE: connecting $selMac (intrusive)..."
-    name=$(gattRead "$selMac" 2a00); man=$(gattRead "$selMac" 2a29)
-    mod=$(gattRead "$selMac" 2a24);  fw=$(gattRead "$selMac" 2a26)
-    svc=$(gattServices "$selMac")
-    PROMPT "== GATT probe $selMac ==
+    LED AMBER; LOG yellow "ACTIVE: connecting $mac (intrusive)..."
+    spinId=$(START_SPINNER "Probing ${mac: -8}... (can take up to a minute)" 2>/dev/null)
+    name=$(gattRead "$mac" 2a00); man=$(gattRead "$mac" 2a29)
+    mod=$(gattRead "$mac" 2a24);  fw=$(gattRead "$mac" 2a26)
+    svc=$(gattServices "$mac")
+    [ -n "$spinId" ] && STOP_SPINNER "$spinId" 2>/dev/null
+    PROMPT "== GATT probe $mac ==
 Name: ${name:-?}
 Manufacturer: ${man:-?}
 Model: ${mod:-?}
@@ -768,6 +816,19 @@ Firmware: ${fw:-?}
 Services(GATT-fp): ${svc:-?}
 (blank = refused connection / not readable)"
     LED BLUE
+}
+
+# Action menu shown after a Bluetooth (non-tag) device's details while active mode is on.
+# "Back" is the default so a quick press never starts an active connection by accident.
+btActions() {   # mac
+    local mac="$1" act
+    while true; do
+        act=$(LIST_PICKER "BT device ${mac: -8}" "Probe (ACTIVE - connects)" "Back" "Back") || return
+        case "$act" in
+            "Probe (ACTIVE - connects)") probeDevice "$mac" ;;
+            "Back")                      return ;;
+        esac
+    done
 }
 
 # ============================================================
@@ -908,8 +969,9 @@ readTagInfoDult() {   # mac -> decoded lines (or empty)
          else if(op=="080c"){ split("Full Medium Low Critical",bn," "); printf "Battery: %s\n", (v1>=0&&v1<=3)?bn[v1+1]:v1 } }'
 }
 readTagInfo() {   # mac lbl
-    local mac="$1" lbl="$2" name man mod fw dult info
+    local mac="$1" lbl="$2" name man mod fw dult info spinId
     LED AMBER; LOG yellow "ACTIVE: reading $mac ($lbl) - intrusive..."
+    spinId=$(START_SPINNER "Reading $lbl... (can take up to a minute)" 2>/dev/null)
     name=$(gattReadTag "$mac" 2a00); man=$(gattReadTag "$mac" 2a29)
     mod=$(gattReadTag "$mac" 2a24);  fw=$(gattReadTag "$mac" 2a26)
     info="== Tag info $mac ==
@@ -922,6 +984,7 @@ Firmware: ${fw:-?}"
     [ -n "$dult" ] && info="$info
 -- DULT non-owner (experimental) --
 $dult"
+    [ -n "$spinId" ] && STOP_SPINNER "$spinId" 2>/dev/null
     LED BLUE
     PROMPT "$info
 (No serial: a non-owner can't read it - DULT needs a physical 10 s button hold and returns only
@@ -971,31 +1034,19 @@ findTag() {   # mac lbl
     done
 }
 
-# Tag tools hub: pick a tag in view, then act on it (passive Find, or active Ring / Read info).
-tagTools() {
-    local rows=() macs=() lbls=() sig mac src lbl pick i selMac selLbl act
-    while IFS='|' read -r sig mac src lbl; do
-        [ "$src" = "TAG" ] || continue
-        [ -z "$mac" ] && continue
-        macs+=("$mac"); lbls+=("$lbl")
-        rows+=("$(printf '%4s %s %s' "$sig" "${mac: -8}" "${lbl:0:16}")")
-    done < <(liveSnapshotRows)
-    if [ ${#rows[@]} -eq 0 ]; then PROMPT "No tracker tags in view.
-Let the radar run a few seconds so tags appear, then try again."; return; fi
+# Per-tag action menu (Find / Ring / Read info), opened from a tracker tag's device-detail view
+# (radar -> GREEN -> pick a "T" row). Loops until Back (or RED). Find is passive; Ring and Read
+# info need active mode.
+tagActions() {   # mac lbl
+    local mac="$1" lbl="$2" act
     while true; do
-        pick=$(LIST_PICKER "Tag tools - pick a tag (RED=back)" "${rows[@]}" "${rows[0]}") || return
-        selMac=""; selLbl=""; i=0
-        while [ $i -lt ${#rows[@]} ]; do [ "${rows[$i]}" = "$pick" ] && { selMac="${macs[$i]}"; selLbl="${lbls[$i]}"; break; }; i=$((i+1)); done
-        [ -n "$selMac" ] || continue
-        while true; do
-            act=$(LIST_PICKER "$selLbl ${selMac: -8}" "Find (proximity, passive)" "Ring (ACTIVE)" "Read info (ACTIVE)" "Back to tag list" "Find (proximity, passive)") || break
-            case "$act" in
-                "Find (proximity, passive)") findTag "$selMac" "$selLbl" ;;
-                "Ring (ACTIVE)")      [ "$activeFp" = true ] && ringSelected "$selMac" "$selLbl" || activeOffMsg ;;
-                "Read info (ACTIVE)") [ "$activeFp" = true ] && readTagInfo "$selMac" "$selLbl" || activeOffMsg ;;
-                "Back to tag list")   break ;;
-            esac
-        done
+        act=$(LIST_PICKER "$lbl ${mac: -8} - tag tools" "Find (proximity, passive)" "Ring (ACTIVE)" "Read info (ACTIVE)" "Back" "Find (proximity, passive)") || return
+        case "$act" in
+            "Find (proximity, passive)") findTag "$mac" "$lbl" ;;
+            "Ring (ACTIVE)")      if [ "$activeFp" = true ]; then ringSelected "$mac" "$lbl"; else activeOffMsg; fi ;;
+            "Read info (ACTIVE)") if [ "$activeFp" = true ]; then readTagInfo "$mac" "$lbl"; else activeOffMsg; fi ;;
+            "Back")               return ;;
+        esac
     done
 }
 
@@ -1015,34 +1066,24 @@ enableActive() {
     c=$(LIST_PICKER "Enable ACTIVE mode?" "Yes - connect to devices (ACTIVE)" "No - stay passive" "No - stay passive")
     [ "$c" = "Yes - connect to devices (ACTIVE)" ] || { LOG green "Stayed passive (Stages 1-2 only)."; return; }
     activeFp=true
-    LOG red "ACTIVE mode ON - 'Probe BT device' added; Tag tools' Ring/Read info now enabled."
+    LOG red "ACTIVE mode ON - device details now offer Probe (Bluetooth) and a tag's Ring / Read info."
 }
 
 menu() {
-    local choice modeItem extra
+    local choice modeItem
     while true; do
-        if [ "$activeFp" = true ]; then
-            modeItem="Active mode: ON (disable)"; extra="Probe BT device (ACTIVE!)"
-        else
-            modeItem="Active mode: OFF (enable)"; extra=""
-        fi
-        # Flat, titled, SCROLLABLE list - scroll down to reach items below the screen.
-        if [ -n "$extra" ]; then
-            choice=$(LIST_PICKER "Main Menu" "Start scan" "Take snapshot" "Compare snapshots" "Tag tools (find/ring/info)" "Learn known here" "Clear saved data" "Stop & exit" "$modeItem" "$extra" "Start scan")
-        else
-            choice=$(LIST_PICKER "Main Menu" "Start scan" "Take snapshot" "Compare snapshots" "Tag tools (find/ring/info)" "Learn known here" "Clear saved data" "Stop & exit" "$modeItem" "Start scan")
-        fi
-        [ $? -ne 0 ] && continue
+        if [ "$activeFp" = true ]; then modeItem="Active mode: ON (disable)"; else modeItem="Active mode: OFF (enable)"; fi
+        # Flat, titled, SCROLLABLE list - scroll down to reach items below the screen. Per-device
+        # actions (Bluetooth probe, tag Find / Ring / Read info) live on each device's detail view.
+        choice=$(LIST_PICKER "Main Menu" "Start scan" "Take snapshot" "Compare snapshots" "Learn known here" "Clear saved data" "Stop & exit" "$modeItem" "Start scan") || continue
         case "$choice" in
             "Start scan")                 radar ;;
             "Take snapshot")              snapshotAndClear ;;
             "Compare snapshots")          doCompare ;;
-            "Tag tools (find/ring/info)") tagTools ;;
             "Learn known here")           learnKnown ;;
             "Clear saved data")           clearHistory ;;
             "Active mode: OFF (enable)")  enableActive ;;
             "Active mode: ON (disable)")  activeFp=false; LOG green "ACTIVE mode OFF - passive only (Stages 1-2)." ;;
-            "Probe BT device (ACTIVE!)")  gattProbe ;;
             "Stop & exit")                LOG green "Stopping SlipperyPickle."; cleanupLive; cleanup; exit 0 ;;
         esac
     done
@@ -1129,9 +1170,15 @@ function tracker(mfr,svcd,svc16,  ln,st,dt,sep,d,b0){
   if(sdata(svcd,"FCB2")!="NONE") return "DULT-tag"
   return "" }
 BEGIN{
-  while((getline L < OUIFILE) > 0){
-     n=split(L,a,/[ \t]+/); if(n<2) continue
-     k=toupper(substr(a[1],1,8)); if(!(k in oui)){ g=a[2]; sub(/[.,]+$/,"",g); oui[k]=g }
+  # Load the OUI vendor table ONCE. Lines are TAB-delimited ("AA:BB:CC<TAB>Vendor Name"); the
+  # key is the 8-char prefix, the value is the first word of the vendor. Splitting on a fixed
+  # tab FS (getline into fields) is ~30% faster than a regex split per line, which matters
+  # because this ~40k-line load is the radar's cold-start cost before the first devices appear.
+  FS="\t"
+  while((getline < OUIFILE) > 0){
+     if($2=="") continue
+     k=toupper(substr($1,1,8)); if(k in oui) continue
+     g=$2; sub(/[ \t].*/,"",g); sub(/[.,]+$/,"",g); oui[k]=g
   }
   close(OUIFILE)
   comp["76"]="Apple"; comp["117"]="Samsung"; comp["224"]="Google"; comp["6"]="Microsoft"
@@ -1153,6 +1200,10 @@ $1=="FLUSH"{
   else close(OBS)
   next
 }
+# Input rows:  W | time | mac | signal | freq                                     (from recon.db)
+#              B | last_seen | mac | rssi | company | name | mfr | svcd | svc16     (from blue5.db)
+# Locals: m = normalized MAC, v = OUI vendor, s = signal, co = BLE company name, nm = device name,
+#         tg = tracker-tag type (empty if not a tag). lc = rows written since last trim; OBS = $obs.
 $1=="W"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); print $2"|"m"|"s"|WIFI|"v"|||"$5 >> OBS; lc++; next }
 $1=="B"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); co=($5 in comp)?comp[$5]:""; nm=$6; gsub(/\|/,"",nm);
   tg=tracker(toupper($7),toupper($8),toupper($9));    # field 9 = tracker type (empty if not a tag) -> radar "T"
@@ -1164,6 +1215,9 @@ AWKEOF
 # Pure busybox-awk hex (no strtonum). Prints only when a MAC's fingerprint first appears
 # or changes, so $iefp stays small. Validated against live wlan0mon probe-reqs.
 cat > "$fpcapAwk" <<'FPEOF'
+# Vars: H  = the probe-request frame as one lowercase hex string (accumulated from tcpdump -xx);
+#       sa = source MAC; rtl = radiotap-header length; hx(c) = one hex digit -> 0..15;
+#       b(H,p) = the byte at offset p of H; lo/hi = the two sequence-control bytes; seq = seqno.
 function hx(c){ return index("0123456789abcdef", tolower(c)) - 1 }
 function b(H,p,  s){ s=substr(H,p*2+1,2); if(length(s)<2) return -1; return hx(substr(s,1,1))*16 + hx(substr(s,2,1)) }
 function finish(  rtl,p,total,tag,len,order,caps,fp,lo,hi,seq){
@@ -1279,26 +1333,34 @@ SNEOF
 
 # Identity correlation (union-find + PNL rare-SSID union + mutual-NN cross-radio).
 cat > "$cmpAwk" <<'CMEOF'
+# ---- NAMING (short loop vars i/j/s/n/r/t/a/b/d kept idiomatic; everything else is spelled out) ----
+# ANCHOR/key = one observed identity (its strongest token, else "W:src:mac"). ROOT = the cluster an
+# anchor resolves to after union-find = one real device. parent[]/find()/union()/noteKey() = union-find.
+# key* = per-anchor accumulators & latest evidence; dev* = per-root (per-device) results rolled up in
+# END; hist*/knownTok = prior-session history & ignore-list; ssid*/fp* = rare-value union buckets;
+# wifiRoots/btRoots/xWifi/xBt = cross-radio pairing; rootSnaps[root] = snapshots a cluster appears in;
+# SUBSEP joins compound keys & token lists. Shell -v params (TH NS TOL XMIN CMN FCM XCAP) are uppercase.
+# ----------------------------------------------------------------------------------------------------
 BEGIN{ FS="|"
   # KNOWN: one identity token per line = your own/authorized devices (see $knownFile).
-  if(KNOWN!=""){ while((getline L < KNOWN)>0){ if(L!="") kn[L]=1 } close(KNOWN) }
+  if(KNOWN!=""){ while((getline L < KNOWN)>0){ if(L!="") knownTok[L]=1 } close(KNOWN) }
   # HIST: token<TAB>firstSeen<TAB>lastSeen<TAB>sessions, from prior runs (see $histFile).
   if(HIST!=""){ while((getline L < HIST)>0){ nf=split(L,HH,"\t"); if(nf>=4 && HH[1]!=""){
-       h_first[HH[1]]=HH[2]+0; h_sess[HH[1]]=HH[4]+0 } } close(HIST) }
+       histFirst[HH[1]]=HH[2]+0; histSess[HH[1]]=HH[4]+0 } } close(HIST) }
 }
-function find(x,  r){ r=x; while(par[r]!=r && par[r]!="") r=par[r];
-                      while(par[x]!=r && par[x]!=""){ n=par[x]; par[x]=r; x=n } return r }
-function uni(a,b,  ra,rb){ if(a==""||b=="")return; if(!(a in par))par[a]=a;
-                      if(!(b in par))par[b]=b; ra=find(a); rb=find(b); if(ra!=rb)par[rb]=ra }
-function tok(x){ if(x==""||x=="?")return ""; if(!(x in par))par[x]=x; return x }
+function find(x,  r){ r=x; while(parent[r]!=r && parent[r]!="") r=parent[r];
+                      while(parent[x]!=r && parent[x]!=""){ n=parent[x]; parent[x]=r; x=n } return r }
+function union(a,b,  ra,rb){ if(a==""||b=="")return; if(!(a in parent))parent[a]=a;
+                      if(!(b in parent))parent[b]=b; ra=find(a); rb=find(b); if(ra!=rb)parent[rb]=ra }
+function noteKey(x){ if(x==""||x=="?")return ""; if(!(x in parent))parent[x]=x; return x }
 # Past-session history for a cluster = the best (max sessions / earliest first-seen) over its
 # strong identity tokens. Tokens are per-device (hostname / BLE name / stable MAC), so they
 # persist across MAC rotation and across sessions.
-function rhist(r,  i,TT,nn){ Rsess[r]=0; Rfseen[r]=0
-  nn=split(Rtoks[r],TT,SUBSEP)
+function rollupHistory(r,  i,TT,nn){ devSessions[r]=0; devHistFirst[r]=0
+  nn=split(devTokens[r],TT,SUBSEP)
   for(i=1;i<=nn;i++){ if(TT[i]=="")continue
-    if((TT[i] in h_sess) && h_sess[TT[i]]>Rsess[r]) Rsess[r]=h_sess[TT[i]]
-    if((TT[i] in h_first) && (Rfseen[r]==0 || h_first[TT[i]]<Rfseen[r])) Rfseen[r]=h_first[TT[i]] } }
+    if((TT[i] in histSess) && histSess[TT[i]]>devSessions[r]) devSessions[r]=histSess[TT[i]]
+    if((TT[i] in histFirst) && (devHistFirst[r]==0 || histFirst[TT[i]]<devHistFirst[r])) devHistFirst[r]=histFirst[TT[i]] } }
 {
   snap=$1+0; src=$2; mac=$3; rnd=$4; ven=$5; fp=$6; probes=$7;
   bleco=$8; blen=$9; model=$10; host=$11; os=$12; rssi=$13; isap=$14; first=$15; last=$16;
@@ -1307,145 +1369,147 @@ function rhist(r,  i,TT,nn){ Rsess[r]=0; Rfseen[r]=0
   if(host!=""  && host!="*")                 T[++nt]="H:" tolower(host);
   if(bleco!="" && blen!="")                   T[++nt]="B:" bleco ":" tolower(blen);
   if(mac!="" && rnd=="0")                      T[++nt]="M:" mac;
-  for(i=1;i<=nt;i++){ tok(T[i]); if(i>1) uni(T[1],T[i]) }
+  for(i=1;i<=nt;i++){ noteKey(T[i]); if(i>1) union(T[1],T[i]) }
   if(nt>0) anchor=T[1];
-  else { anchor="W:" src ":" mac; tok(anchor) }
+  else { anchor="W:" src ":" mac; noteKey(anchor) }
   # Per-key: strong identity tokens (for known-list + history), known flag, and dwell epochs.
-  for(i=1;i<=nt;i++){ if(!((anchor SUBSEP T[i]) in ktseen)){ ktseen[anchor SUBSEP T[i]]=1;
-        keytoks[anchor]=keytoks[anchor] SUBSEP T[i] } if(T[i] in kn) key_known[anchor]=1 }
-  if(first ~ /^[0-9]+$/){ fv=first+0; if(fv>0 && (!(anchor in kfirst)||fv<kfirst[anchor])) kfirst[anchor]=fv }
-  if(last  ~ /^[0-9]+$/){ lv=last+0;  if(lv>0 && (!(anchor in klast)||lv>klast[anchor]))  klast[anchor]=lv }
+  for(i=1;i<=nt;i++){ if(!((anchor SUBSEP T[i]) in keyTokSeen)){ keyTokSeen[anchor SUBSEP T[i]]=1;
+        keyTokens[anchor]=keyTokens[anchor] SUBSEP T[i] } if(T[i] in knownTok) keyKnown[anchor]=1 }
+  # a raw MAC learned by "Learn known here" (R:) also marks it known - covers randomized MACs
+  if(mac!="" && (("R:" mac) in knownTok)) keyKnown[anchor]=1
+  if(first ~ /^[0-9]+$/){ fv=first+0; if(fv>0 && (!(anchor in keyFirst)||fv<keyFirst[anchor])) keyFirst[anchor]=fv }
+  if(last  ~ /^[0-9]+$/){ lv=last+0;  if(lv>0 && (!(anchor in keyLast)||lv>keyLast[anchor]))  keyLast[anchor]=lv }
   # The IE fingerprint is NOT unique: every phone of the same model + OS build sends the same
   # IEs. So it is not a strong token; like the PNL it only links identities when it is RARE
   # (shared by 2..FCM identities) - decided in END once all snapshots are read.
-  if(fp!="" && !((fp SUBSEP anchor) in faseen)){ faseen[fp SUBSEP anchor]=1;
-     fanch[fp]=fanch[fp] SUBSEP anchor; fcount[fp]++ }
-  if(probes!=""){ np=split(probes, PP, ";");
-     for(i=1;i<=np;i++){ s=PP[i]; if(s=="")continue; sl=tolower(s);
-        if(!((sl SUBSEP anchor) in saseen)){ saseen[sl SUBSEP anchor]=1;
-           sanch[sl]=sanch[sl] SUBSEP anchor; scount[sl]++ } } }
+  if(fp!="" && !((fp SUBSEP anchor) in fpSeen)){ fpSeen[fp SUBSEP anchor]=1;
+     fpAnch[fp]=fpAnch[fp] SUBSEP anchor; fpCnt[fp]++ }
+  if(probes!=""){ nProbes=split(probes, PP, ";");
+     for(i=1;i<=nProbes;i++){ s=PP[i]; if(s=="")continue; sl=tolower(s);
+        if(!((sl SUBSEP anchor) in ssidSeen)){ ssidSeen[sl SUBSEP anchor]=1;
+           ssidAnch[sl]=ssidAnch[sl] SUBSEP anchor; ssidCnt[sl]++ } } }
   key=anchor;
-  seen[key SUBSEP snap]=1;
+  snapSeen[key SUBSEP snap]=1;
   if(rssi ~ /^-?[0-9]+$/){ rv=rssi+0;
-      if(rv>-99 && (!((key SUBSEP snap) in krs) || rv>krs[key SUBSEP snap])) krs[key SUBSEP snap]=rv }
-  if(!(key in krad)) krad[key]=radio; else if(krad[key]!=radio) krad[key]="MIX";
-  if(host!="" && host!="*") ev_host[key]=host;
-  if(os!="")   ev_os[key]=os;
-  if(model!="") ev_model[key]=model;
-  if(bleco!="") ev_bleco[key]=bleco;
-  if(blen!="")  ev_blen[key]=blen;
-  if(ven!="" && ven!="?") ev_ven[key]=ven;
-  if(fp!="")   ev_fp[key]=fp;
-  if(isap=="1") ev_ap[key]=1;
+      if(rv>-99 && (!((key SUBSEP snap) in keyRssi) || rv>keyRssi[key SUBSEP snap])) keyRssi[key SUBSEP snap]=rv }
+  if(!(key in keyRadio)) keyRadio[key]=radio; else if(keyRadio[key]!=radio) keyRadio[key]="MIX";
+  if(host!="" && host!="*") keyHost[key]=host;
+  if(os!="")   keyOs[key]=os;
+  if(model!="") keyModel[key]=model;
+  if(bleco!="") keyBleco[key]=bleco;
+  if(blen!="")  keyBleName[key]=blen;
+  if(ven!="" && ven!="?") keyVendor[key]=ven;
+  if(fp!="")   keyFp[key]=fp;
+  if(isap=="1") keyAp[key]=1;
   if(model ~ /AirTag|FindMy-tag|SmartTag|Tile|Chipolo|Pebblebee|Google-FMDN|DULT-tag/){
-     if(!(key in ev_trk) || model ~ /separated/) ev_trk[key]=model }
-  if(probes!="" && !(key in ev_pnl)) ev_pnl[key]=probes;
-  if(mac!="")  ev_macs[key]=ev_macs[key] (index(" " ev_macs[key] " ", " " mac " ")?"":(ev_macs[key]==""?"":" ") mac);
-  allkeys[key]=1;
+     if(!(key in keyTracker) || model ~ /separated/) keyTracker[key]=model }
+  if(probes!="" && !(key in keyPnl)) keyPnl[key]=probes;
+  if(mac!="")  keyMacs[key]=keyMacs[key] (index(" " keyMacs[key] " ", " " mac " ")?"":(keyMacs[key]==""?"":" ") mac);
+  allKeys[key]=1;
 }
 END{
-  for(s in scount){ if(scount[s]>=2 && scount[s]<=CMN){
-     n=split(sanch[s], AA, SUBSEP); base="";
-     for(i=1;i<=n;i++){ if(AA[i]=="")continue; if(base=="")base=AA[i]; else uni(base,AA[i]) } } }
-  for(f in fcount){ if(fcount[f]>=2 && fcount[f]<=FCM){
-     n=split(fanch[f], AA, SUBSEP); base="";
-     for(i=1;i<=n;i++){ if(AA[i]=="")continue; if(base=="")base=AA[i]; else uni(base,AA[i]) } } }
-  for(k in allkeys){ r=find(k); root[k]=r; roots[r]=1 }
-  for(sk in seen){ split(sk,sa,SUBSEP); kk=sa[1]; sn=sa[2]; r=root[kk];
-                   if(!((r SUBSEP sn) in rs)){ rs[r SUBSEP sn]=1; cnt[r]++ } }
-  for(k in allkeys){ r=root[k];
-     for(s=1;s<=NS;s++){ if((k SUBSEP s) in krs){ v=krs[k SUBSEP s];
-        if(!((r SUBSEP s) in Rrs) || v>Rrs[r SUBSEP s]) Rrs[r SUBSEP s]=v } } }
-  for(k in allkeys){ r=root[k];
-    if(!(r in Rrad)) Rrad[r]=krad[k]; else if(Rrad[r]!=krad[k]) Rrad[r]="MIX";
-    if(ev_host[k]!="")  R_host[r]=ev_host[k];
-    if(ev_os[k]!="")    R_os[r]=ev_os[k];
-    if(ev_model[k]!="") R_model[r]=ev_model[k];
-    if(ev_bleco[k]!="") R_bleco[r]=ev_bleco[k];
-    if(ev_blen[k]!="")  R_blen[r]=ev_blen[k];
-    if(ev_ven[k]!="")   R_ven[r]=ev_ven[k];
-    if(ev_fp[k]!="")    R_fp[r]=ev_fp[k];
-    if(k in ev_ap)      R_ap[r]=1;
-    if(k in ev_trk){ if(!(r in R_trk) || ev_trk[k] ~ /separated/) R_trk[r]=ev_trk[k] }
-    if(ev_pnl[k]!="" && !(r in R_pnl)) R_pnl[r]=ev_pnl[k];
-    if(ev_macs[k]!="")  R_macs[r]=R_macs[r] (R_macs[r]==""?"":" ") ev_macs[k];
-    if(k in key_known) R_known[r]=1;
-    if(k in kfirst){ if(!(r in Rfirst)||kfirst[k]<Rfirst[r]) Rfirst[r]=kfirst[k] }
-    if(k in klast){  if(!(r in Rlast) ||klast[k] >Rlast[r])  Rlast[r] =klast[k] }
-    nn=split(keytoks[k],TT,SUBSEP); for(ti=1;ti<=nn;ti++){ if(TT[ti]=="")continue
-       if(!((r SUBSEP TT[ti]) in rtseen)){ rtseen[r SUBSEP TT[ti]]=1; Rtoks[r]=Rtoks[r] SUBSEP TT[ti] } }
+  for(s in ssidCnt){ if(ssidCnt[s]>=2 && ssidCnt[s]<=CMN){
+     n=split(ssidAnch[s], AA, SUBSEP); base="";
+     for(i=1;i<=n;i++){ if(AA[i]=="")continue; if(base=="")base=AA[i]; else union(base,AA[i]) } } }
+  for(f in fpCnt){ if(fpCnt[f]>=2 && fpCnt[f]<=FCM){
+     n=split(fpAnch[f], AA, SUBSEP); base="";
+     for(i=1;i<=n;i++){ if(AA[i]=="")continue; if(base=="")base=AA[i]; else union(base,AA[i]) } } }
+  for(k in allKeys){ r=find(k); rootOf[k]=r; allRoots[r]=1 }
+  for(sk in snapSeen){ split(sk,sa,SUBSEP); kk=sa[1]; sn=sa[2]; r=rootOf[kk];
+                   if(!((r SUBSEP sn) in rootSnapHit)){ rootSnapHit[r SUBSEP sn]=1; rootSnaps[r]++ } }
+  for(k in allKeys){ r=rootOf[k];
+     for(s=1;s<=NS;s++){ if((k SUBSEP s) in keyRssi){ v=keyRssi[k SUBSEP s];
+        if(!((r SUBSEP s) in devRssi) || v>devRssi[r SUBSEP s]) devRssi[r SUBSEP s]=v } } }
+  for(k in allKeys){ r=rootOf[k];
+    if(!(r in devRadio)) devRadio[r]=keyRadio[k]; else if(devRadio[r]!=keyRadio[k]) devRadio[r]="MIX";
+    if(keyHost[k]!="")  devHost[r]=keyHost[k];
+    if(keyOs[k]!="")    devOs[r]=keyOs[k];
+    if(keyModel[k]!="") devModel[r]=keyModel[k];
+    if(keyBleco[k]!="") devBleco[r]=keyBleco[k];
+    if(keyBleName[k]!="")  devBleName[r]=keyBleName[k];
+    if(keyVendor[k]!="")   devVendor[r]=keyVendor[k];
+    if(keyFp[k]!="")    devFp[r]=keyFp[k];
+    if(k in keyAp)      devAp[r]=1;
+    if(k in keyTracker){ if(!(r in devTracker) || keyTracker[k] ~ /separated/) devTracker[r]=keyTracker[k] }
+    if(keyPnl[k]!="" && !(r in devPnl)) devPnl[r]=keyPnl[k];
+    if(keyMacs[k]!="")  devMacs[r]=devMacs[r] (devMacs[r]==""?"":" ") keyMacs[k];
+    if(k in keyKnown) devKnown[r]=1;
+    if(k in keyFirst){ if(!(r in devFirst)||keyFirst[k]<devFirst[r]) devFirst[r]=keyFirst[k] }
+    if(k in keyLast){  if(!(r in devLast) ||keyLast[k] >devLast[r])  devLast[r] =keyLast[k] }
+    nn=split(keyTokens[k],TT,SUBSEP); for(ti=1;ti<=nn;ti++){ if(TT[ti]=="")continue
+       if(!((r SUBSEP TT[ti]) in rootTokSeen)){ rootTokSeen[r SUBSEP TT[ti]]=1; devTokens[r]=devTokens[r] SUBSEP TT[ti] } }
   }
-  for(r in roots){
-    lbl=R_host[r];
-    if(lbl=="") lbl=(R_bleco[r]!=""? R_bleco[r] " " R_blen[r] : "");
-    if(lbl=="" && R_model[r]!="") lbl=R_model[r];
-    if(lbl=="") lbl=(R_ven[r]!=""? R_ven[r] (R_os[r]!=""? " "R_os[r]:"") : "");
-    if(lbl=="" && R_pnl[r]!=""){ split(R_pnl[r],QQ,";"); lbl="PNL:" QQ[1] }
-    if(lbl=="" && R_fp[r]!="") lbl="fp-dev";
-    m=R_macs[r]; sub(/^ +/,"",m); split(m,mm," ");
+  for(r in allRoots){
+    lbl=devHost[r];
+    if(lbl=="") lbl=(devBleco[r]!=""? devBleco[r] " " devBleName[r] : "");
+    if(lbl=="" && devModel[r]!="") lbl=devModel[r];
+    if(lbl=="") lbl=(devVendor[r]!=""? devVendor[r] (devOs[r]!=""? " "devOs[r]:"") : "");
+    if(lbl=="" && devPnl[r]!=""){ split(devPnl[r],QQ,";"); lbl="PNL:" QQ[1] }
+    if(lbl=="" && devFp[r]!="") lbl="fp-dev";
+    m=devMacs[r]; sub(/^ +/,"",m); split(m,mm," ");
     if(lbl=="") lbl=mm[1];
     # Access points (anything that beacons) are infrastructure: say so in the label.
-    if(r in R_ap) lbl="AP " (R_ven[r]!=""? R_ven[r] : mm[1]);
+    if(r in devAp) lbl="AP " (devVendor[r]!=""? devVendor[r] : mm[1]);
     # Tracker tags: the tag type says more than the vendor ("Apple") does.
-    if(r in R_trk) lbl="TAG " R_trk[r];
-    R_lbl[r]=lbl; R_m1[r]=mm[1];
+    if(r in devTracker) lbl="TAG " devTracker[r];
+    devLabel[r]=lbl; devMac1[r]=mm[1];
   }
   # Known/authorized devices (on the ignore-list) are hidden from every result section.
-  nk=0; for(r in roots){ if(r in R_known) nk++ }
-  n=0; for(r in roots){ if(cnt[r]>=TH && !(r in R_known)) ord[++n]=r }
-  for(i=1;i<=n;i++)for(j=i+1;j<=n;j++) if(cnt[ord[j]]>cnt[ord[i]]){t=ord[i];ord[i]=ord[j];ord[j]=t}
+  nk=0; for(r in allRoots){ if(r in devKnown) nk++ }
+  n=0; for(r in allRoots){ if(rootSnaps[r]>=TH && !(r in devKnown)) flagOrder[++n]=r }
+  for(i=1;i<=n;i++)for(j=i+1;j<=n;j++) if(rootSnaps[flagOrder[j]]>rootSnaps[flagOrder[i]]){t=flagOrder[i];flagOrder[i]=flagOrder[j];flagOrder[j]=t}
   # Tracker tags that recur across separated snapshots = the AirGuard / BLE-Doubt signal:
   # the same tag keeps showing up wherever you are. Tags away from their owner rank first.
-  nt=0; for(r in roots){ if((r in R_trk) && cnt[r]>=TH && !(r in R_known)) tr[++nt]=r }
+  nt=0; for(r in allRoots){ if((r in devTracker) && rootSnaps[r]>=TH && !(r in devKnown)) trkOrder[++nt]=r }
   for(i=1;i<=nt;i++)for(j=i+1;j<=nt;j++){
-     si=(R_trk[tr[i]] ~ /separated/); sj=(R_trk[tr[j]] ~ /separated/)
-     if(sj>si || (sj==si && cnt[tr[j]]>cnt[tr[i]])){t=tr[i];tr[i]=tr[j];tr[j]=t} }
-  ns=0; for(i=1;i<=nt;i++) if(R_trk[tr[i]] ~ /separated/) ns++
+     si=(devTracker[trkOrder[i]] ~ /separated/); sj=(devTracker[trkOrder[j]] ~ /separated/)
+     if(sj>si || (sj==si && rootSnaps[trkOrder[j]]>rootSnaps[trkOrder[i]])){t=trkOrder[i];trkOrder[i]=trkOrder[j];trkOrder[j]=t} }
+  ns=0; for(i=1;i<=nt;i++) if(devTracker[trkOrder[i]] ~ /separated/) ns++
   printf("TRACKERS %d %d\n", nt, ns);
-  for(i=1;i<=nt;i++){ r=tr[i]; printf("t\t%d/%d\t%s\t%s\n", cnt[r], NS, R_trk[r], R_m1[r]) }
+  for(i=1;i<=nt;i++){ r=trkOrder[i]; printf("t\t%d/%d\t%s\t%s\n", rootSnaps[r], NS, devTracker[r], devMac1[r]) }
   printf("KNOWN %d\n", nk);
   printf("FLAGGED %d\n", n);
-  for(i=1;i<=n;i++){ r=ord[i]; rhist(r)
-    dw=((r in Rlast)&&(r in Rfirst))?(Rlast[r]-Rfirst[r]):0; if(dw<0)dw=0
-    printf("f\t%d/%d\t%s\t%s\t%s\t%s\t%d\t%d\n", cnt[r], NS, R_lbl[r],
-           (R_os[r]!=""?R_os[r]:"-"), (Rrad[r]!=""?Rrad[r]:"-"), R_m1[r], dw, Rsess[r]+1);
+  for(i=1;i<=n;i++){ r=flagOrder[i]; rollupHistory(r)
+    dwell=((r in devLast)&&(r in devFirst))?(devLast[r]-devFirst[r]):0; if(dwell<0)dwell=0
+    printf("f\t%d/%d\t%s\t%s\t%s\t%s\t%d\t%d\n", rootSnaps[r], NS, devLabel[r],
+           (devOs[r]!=""?devOs[r]:"-"), (devRadio[r]!=""?devRadio[r]:"-"), devMac1[r], dwell, devSessions[r]+1);
   }
-  nw=0; nb=0;
-  for(r in roots){ if(cnt[r]<XMIN || (r in R_known)) continue;
+  nWifiRoots=0; nBtRoots=0;
+  for(r in allRoots){ if(rootSnaps[r]<XMIN || (r in devKnown)) continue;
      # an AP cannot be the WiFi radio of a phone/wearable, so APs never enter the pairing
-     if(Rrad[r]=="WIFI"){ if(!(r in R_ap)) warr[++nw]=r }
-     else if(Rrad[r]=="BLE"){ if(!(r in R_trk)) barr[++nb]=r } }   # a tag has no WiFi radio
-  for(iw=1;iw<=nw;iw++){ a=warr[iw]; bestsc[a]=9999; bestb[a]="" }
-  for(ib=1;ib<=nb;ib++){ b=barr[ib]; bbestsc[b]=9999; bbesta[b]="" }
-  for(iw=1;iw<=nw;iw++){ a=warr[iw];
-    for(ib=1;ib<=nb;ib++){ b=barr[ib];
-      if(R_os[a]!="" && R_os[b]!="" && R_os[a]!=R_os[b]) continue;
-      shared=0; hits=0; dsum=0;
+     if(devRadio[r]=="WIFI"){ if(!(r in devAp)) wifiRoots[++nWifiRoots]=r }
+     else if(devRadio[r]=="BLE"){ if(!(r in devTracker)) btRoots[++nBtRoots]=r } }   # a tag has no WiFi radio
+  for(iw=1;iw<=nWifiRoots;iw++){ a=wifiRoots[iw]; wBestScore[a]=9999; wBestBt[a]="" }
+  for(ib=1;ib<=nBtRoots;ib++){ b=btRoots[ib]; bBestScore[b]=9999; bBestWifi[b]="" }
+  for(iw=1;iw<=nWifiRoots;iw++){ a=wifiRoots[iw];
+    for(ib=1;ib<=nBtRoots;ib++){ b=btRoots[ib];
+      if(devOs[a]!="" && devOs[b]!="" && devOs[a]!=devOs[b]) continue;
+      shared=0; hits=0; distSum=0;
       for(s=1;s<=NS;s++){
-        if((a SUBSEP s) in Rrs && (b SUBSEP s) in Rrs){ shared++;
-           d=Rrs[a SUBSEP s]-Rrs[b SUBSEP s]; if(d<0)d=-d;
-           if(d<=TOL){ hits++; dsum+=d } } }
-      if(shared>=XMIN && hits==shared){ sc=dsum/hits;
-         hitsAB[a SUBSEP b]=hits;
-         if(sc<bestsc[a]){ bestsc[a]=sc; bestb[a]=b }
-         if(sc<bbestsc[b]){ bbestsc[b]=sc; bbesta[b]=a } } } }
-  nx=0;
-  for(iw=1;iw<=nw;iw++){ a=warr[iw]; b=bestb[a];
-     if(b==""||bbesta[b]!=a) continue;
-     if(bestsc[a]>TOL) continue;
-     nx++; XA[nx]=a; XB[nx]=b; XH[nx]=hitsAB[a SUBSEP b]; XD[nx]=bestsc[a] }
-  for(i=1;i<=nx;i++)for(j=i+1;j<=nx;j++) if(XD[j]<XD[i]){
-      t=XA[i];XA[i]=XA[j];XA[j]=t; t=XB[i];XB[i]=XB[j];XB[j]=t;
-      t=XH[i];XH[i]=XH[j];XH[j]=t; t=XD[i];XD[i]=XD[j];XD[j]=t }
-  if(XCAP>0 && nx>XCAP) nx=XCAP;
-  printf("CROSS %d\n", nx);
-  for(i=1;i<=nx;i++){ a=XA[i]; b=XB[i];
-      wl=R_lbl[a]; if(wl=="")wl=R_m1[a]; bl=R_lbl[b]; if(bl=="")bl=R_m1[b];
-      printf("x\t%d/%d\t%d\t%s\t%s\t%s\t%s\n", XH[i], NS, XD[i], wl, bl, R_m1[a], R_m1[b]) }
+        if((a SUBSEP s) in devRssi && (b SUBSEP s) in devRssi){ shared++;
+           d=devRssi[a SUBSEP s]-devRssi[b SUBSEP s]; if(d<0)d=-d;
+           if(d<=TOL){ hits++; distSum+=d } } }
+      if(shared>=XMIN && hits==shared){ score=distSum/hits;
+         pairHits[a SUBSEP b]=hits;
+         if(score<wBestScore[a]){ wBestScore[a]=score; wBestBt[a]=b }
+         if(score<bBestScore[b]){ bBestScore[b]=score; bBestWifi[b]=a } } } }
+  nPairs=0;
+  for(iw=1;iw<=nWifiRoots;iw++){ a=wifiRoots[iw]; b=wBestBt[a];
+     if(b==""||bBestWifi[b]!=a) continue;
+     if(wBestScore[a]>TOL) continue;
+     nPairs++; xWifi[nPairs]=a; xBt[nPairs]=b; xHits[nPairs]=pairHits[a SUBSEP b]; xScore[nPairs]=wBestScore[a] }
+  for(i=1;i<=nPairs;i++)for(j=i+1;j<=nPairs;j++) if(xScore[j]<xScore[i]){
+      t=xWifi[i];xWifi[i]=xWifi[j];xWifi[j]=t; t=xBt[i];xBt[i]=xBt[j];xBt[j]=t;
+      t=xHits[i];xHits[i]=xHits[j];xHits[j]=t; t=xScore[i];xScore[i]=xScore[j];xScore[j]=t }
+  if(XCAP>0 && nPairs>XCAP) nPairs=XCAP;
+  printf("CROSS %d\n", nPairs);
+  for(i=1;i<=nPairs;i++){ a=xWifi[i]; b=xBt[i];
+      wl=devLabel[a]; if(wl=="")wl=devMac1[a]; bl=devLabel[b]; if(bl=="")bl=devMac1[b];
+      printf("x\t%d/%d\t%d\t%s\t%s\t%s\t%s\n", xHits[i], NS, xScore[i], wl, bl, devMac1[a], devMac1[b]) }
   # Emit this session's identity tokens (non-known) so the shell can fold them into the
   # cross-session history store. One "k<TAB>token" line per distinct strong token seen.
-  for(r in roots){ if(r in R_known) continue
-     nn=split(Rtoks[r],TT,SUBSEP); for(i=1;i<=nn;i++){ if(TT[i]!="") print "k\t" TT[i] } }
+  for(r in allRoots){ if(r in devKnown) continue
+     nn=split(devTokens[r],TT,SUBSEP); for(i=1;i<=nn;i++){ if(TT[i]!="") print "k\t" TT[i] } }
 }
 CMEOF
 

@@ -88,7 +88,8 @@ single-channel over the session.
 
 ### Stage 3 — active GATT probe (opt-in, off by default)
 
-When `activeFp=true`, you can select one BLE device and the tool will connect to it and read its
+When `activeFp=true`, a Bluetooth device's detail view (radar → select → a `B` row) offers **Probe**;
+the tool then connects to that one device and reads its
 GATT Device Information Service (name / manufacturer / model / firmware) and enumerate its primary
 service UUIDs (a GATT-profile fingerprint). This is **active and intrusive**: it opens a connection
 to that device, may surface a connection hint on it, and contends with the Bluetooth daemon. That is
@@ -96,8 +97,9 @@ why it stays off behind the `activeFp` switch.
 
 ## Tag tools (tracker interaction)
 
-The **Tag tools** menu lists the tracker tags in view and offers three per-tag actions. Only the
-last two are active (behind `activeFp`); the first is passive:
+Opening a tracker tag's details from the radar (a `T` row) leads into a per-tag menu
+(`tagActions`) with three actions. Only the last two are active (behind `activeFp`); the first is
+passive:
 
 - **Find (proximity)** — passive. Reads the selected tag's latest RSSI from the collector's `$obs`
   feed (no connection) and renders a getting-warmer/colder meter so the tag can be walked down —
@@ -142,8 +144,11 @@ After clustering:
   Separated tags keep their address for about a day, so they recur across a session; tags near their
   owner rotate about every 15 minutes, so they mostly will not.
 - **Known devices** — clusters matching any token in `known.txt` are hidden from every section
-  (a count is shown). Tokens are the same per-device identifiers used for clustering, so a known
-  device stays hidden even after it rotates its MAC.
+  (a count is shown). **Learn known here** records each present device's stable identity tokens
+  (`H:` hostname, `B:` BLE company+name, `M:` non-random MAC — these survive MAC rotation) plus its
+  raw MAC (`R:`), so randomized-MAC devices with no name are hidden too, until they rotate. The same
+  filter (`liveLatest`) is applied to the live radar list, header counts, device picker and tag actions
+  when `hideKnownLive=true`, so the live view and Compare agree.
 - **Dwell & cross-session history** — each reported cluster carries its dwell (min first-seen to
   max last-seen across its observations) and a session count looked up from `history.txt` by token.
   After the report, the session's tokens are folded back into `history.txt` and old entries expired.
