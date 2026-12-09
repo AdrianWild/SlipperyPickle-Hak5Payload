@@ -182,4 +182,11 @@ enhancement.
 - Background processes: the database collector co-process, the list renderer, and (Stage 2) the
   `tcpdump` fingerprint sniffer. All are cleaned up on exit.
 - Working files live under `/tmp` and are removed on exit; snapshots and reports are saved under the
-  loot directory for the session.
+  loot directory for the session (`snap_NN.raw`, `labels.txt`, `identities_*.txt` and `.csv`).
+- `loot/slipperypickle/error.log` receives the payload's stderr (the Pineapple otherwise discards it).
+- The radar builds each refresh from one pass over the live feed (`liveFrame`): header statistics and
+  the sorted rows come from the same read, with known devices already removed.
+- An optional auto-snapshot loop shares a lock with manual snapshots and Learn, so only one of them
+  builds records at a time.
+- `tests/run_tests.sh` extracts the awk programs and the pure shell functions from `payload.sh` and
+  checks them against fixed inputs.

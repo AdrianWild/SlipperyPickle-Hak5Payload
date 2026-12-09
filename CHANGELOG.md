@@ -3,6 +3,47 @@
 All notable changes to this project are documented here. Versions use a date-stamped scheme:
 `vYYYYMMDD`, with `-rcN` for release candidates.
 
+## v20261208-rc2 — 2026-12-08
+
+### Changed (clean-up — about 165 fewer lines, 1,701 → 1,536)
+- **Header comment** cut from 136 lines to about 30; the detail lives in README / docs.
+- **Tracker-tag byte rules exist once.** The copy inside the collector is gone; both awk programs
+  load one shared decoder file.
+- **Device details** use the snapshot decoder for the OS family instead of a second vendor→OS table,
+  and no longer request a 200-client JSON dump from PineAP. The "Likely" line now reads
+  `Likely OS: iOS/macOS` (etc.), "Seen via" shows the latest radio, and the **packet count is no
+  longer shown**; band and probed SSIDs still are.
+- Small helpers replace repeated code (`spinStart`/`spinStop`, `radioFlag`); unused leftovers removed
+  (`scanloopPid`, three `killall`s for tools the payload no longer runs); shorter cross-radio note in
+  the report.
+- Tests: 105 checks (12 new ones cover the details screen).
+
+## v20261208-rc1 — 2026-12-08
+
+### Added
+- **Error log.** The payload's stderr now goes to `loot/slipperypickle/error.log` (rolling, last few
+  hundred lines) instead of being discarded by the Pineapple.
+- **Mark one device as known** from its details, via a new per-device action menu that also carries
+  the tag tools and (in active mode) Probe. "Back" is always pre-selected.
+- **Raw-MAC known entries expire** after `knownMacDays` (default 14); the known file is de-duplicated
+  and tidied at launch and after every learn.
+- **Live tracker alert** — red radar line + vibration the first time a tag reporting "separated from
+  its owner" appears (`tagAlert`).
+- **Auto snapshot** (menu item / `autoSnapMins`) and **snapshot labels** (`snapLabels`); Compare lists
+  each snapshot's time, label and device count.
+- **CSV report** written next to every Compare text report.
+- **Passive decodes:** DULT tags are marked `[separated]` from the near-owner bit; AirPods-family
+  adverts show the model and approximate battery in device details (unverified against live AirPods).
+- **`tests/run_tests.sh`** — 93 checks of the awk programs, live list, known list, compare (report,
+  CSV, history) and menu flow; runs on the Pineapple or a desktop.
+
+### Changed (speed)
+- **Radar refresh does one pass instead of two** over the live feed (0.30 s for 70 devices on-device).
+- **Device details open faster**: only the lookups for that device's radio run (Bluetooth device:
+  3.8 s → 0.7 s measured; Wi-Fi device: 3.6 s → 2.9 s).
+- **Startup:** the database health check runs in the background; the radar says it is waiting for
+  devices instead of showing an empty list.
+
 ## v20261128-rc5 — 2026-11-28
 
 ### Changed (speed / feedback — results unchanged)

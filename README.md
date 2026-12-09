@@ -12,7 +12,7 @@ collect and passively sniffs the air. It does not transmit to or connect to any 
 device unless you explicitly enable active mode (see [Passive vs. active](#passive-vs-active)).
 It takes up to 10 seconds to start populating identifiers.
 
-> **Version:** `v20261128-rc5` (release candidate)
+> **Version:** `v20261208-rc2` (release candidate)
 
 ---
 
@@ -56,6 +56,8 @@ as groundwork for AntiHunter.
   are flagged live on the radar with a **`T`** (instead of `B`) and labelled with the tag type, and
   Compare lists the ones that recur across snapshots (tags away from their owner first). Rules follow
   the AirGuard research app.
+- **Tracker alert** — the radar vibrates and prints a red line the first time a tag that reports
+  "separated from its owner" appears.
 - **Tag tools** — open a tracker tag's details in the radar (a `T` row) and act on it:
   - **Find (proximity)** — *passive.* A getting-warmer/colder RSSI meter to physically walk a tag
     down; works even on a tag whose speaker has been disabled, where ringing can't help.
@@ -70,8 +72,11 @@ as groundwork for AntiHunter.
 - **Dwell & history** — Compare shows how long each identity was present this session (dwell) and
   how many sessions it has been seen across (cross-session memory, auto-expiring after `histDays`).
 - **Known-device filtering** — mark your own/authorised devices (one menu press captures everything
-  currently around you) so they are hidden from the live radar, device picker, tag actions and
-  Compare, leaving only the unknowns. The radar header shows how many are hidden.
+  currently around you, or mark a single device from its details) so they are hidden from the live
+  radar, device picker and Compare, leaving only the unknowns. The radar header shows how many are
+  hidden; raw-MAC entries expire on their own.
+- **Auto snapshots, labels and CSV** — snapshots can be taken on a timer and labelled with where they
+  were taken; Compare writes a CSV next to its text report.
 - **Device detail** — per-device identifiers for manual analysis, including the 802.11 sequence
   number for confirming a MAC rotation by eye.
 
@@ -98,7 +103,7 @@ the [three-stage architecture](#how-it-works-three-stages): 1 = passive database
 | 8 | Advertised service-UUID identification | Zuo, Wen, Lin & Zhang, *Automatic Fingerprinting of Vulnerable BLE IoT Devices with Static UUIDs from Mobile Apps* | ACM CCS 2019 · DOI 10.1145/3319535.3354240 | Stage 1 — service UUIDs identify device types without connecting (e.g. Xiaomi MIoT `0xFE95`) |
 | 9 | Vendor / OS identification | Bluetooth SIG Assigned Numbers; IEEE OUI registry; Huawei CloudCampus & HarmonyOS docs | — | Stage 1 — company IDs / OUIs label devices and gate correlation (never a match key) |
 | 10 | Tracker-tag detection | Heinrich, Bittner & Hollick, *AirGuard – Protecting Android Users From Stalking Attacks By Apple Find My Devices* | [arXiv:2202.11813](https://arxiv.org/abs/2202.11813) (2022) · [code](https://github.com/seemoo-lab/AirGuard) | Stage 1 + radar `T` + Compare — AirTag / Find My / SmartTag / Tile / Chipolo / Pebblebee / Google FMDN byte rules, incl. "separated from owner" |
-| 11 | Standard tracker advertisement (DULT) | Ledvina et al. (Apple & Google), *Detecting Unwanted Location Trackers* | IETF Internet-Draft · [draft-ledvina-apple-google-unwanted-trackers](https://datatracker.ietf.org/doc/html/draft-ledvina-apple-google-unwanted-trackers-03) | Stage 1 — tags advertising service data `0xFCB2` are labelled `DULT-tag` |
+| 11 | Standard tracker advertisement (DULT) | Ledvina et al. (Apple & Google), *Detecting Unwanted Location Trackers* | IETF Internet-Draft · [draft-ledvina-apple-google-unwanted-trackers](https://datatracker.ietf.org/doc/html/draft-ledvina-apple-google-unwanted-trackers-03) | Stage 1 — tags advertising service data `0xFCB2` are labelled `DULT-tag`, with "separated" read from the near-owner bit |
 | 12 | Persistence-based tag detection | Briggs & Geeng, *BLE-Doubt: Smartphone-Based Detection of Malicious Bluetooth Trackers* | IEEE SafeThings 2022 | Compare — flags tags / devices that persist across separated snapshots |
 | 13 | Cross-radio Wi-Fi ↔ Bluetooth co-presence | Longo, Redondi & Cesana, *Pairing Wi-Fi and Bluetooth MAC Addresses Through Passive Packet Capture* | Med-Hoc-Net 2018 | Compare — low-confidence pairing of one device's two radios by RSSI co-presence |
 | 14 | GATT service-UUID fingerprint | Celosia & Cunche, *Fingerprinting BLE Devices Based on the Generic Attribute Profile* | ACM IoT S&P 2019 · DOI 10.1145/3338507.3358617 | Stage 3 — **Probe** on a Bluetooth device's detail view |
@@ -224,6 +229,10 @@ touch:
 | `rssiTol` | `10` | dBm tolerance for cross-radio co-presence. |
 | `liveIe` | `true` | Enable the Stage 2 passive 802.11 fingerprint sniff. |
 | `histDays` | `14` | Cross-session history forgets an identity not seen for this many days (auto-expiry). |
+| `knownMacDays` | `14` | A learned raw MAC is forgotten after this many days (`0` = never). |
+| `tagAlert` | `true` | Vibrate + red radar line when a separated tracker tag first appears. |
+| `autoSnapMins` | `0` | Snapshot every N minutes (`0` = off; also set from the menu). |
+| `snapLabels` | `Home Work Car …` | Labels offered after a manual snapshot (empty = never ask). |
 | `hideKnownLive` | `true` | Also hide learned known devices from the live radar, device picker and tag actions (Compare always hides them). `false` shows everything live. |
 
 The **known-devices list** and **cross-session history** persist in `loot/slipperypickle/known.txt`
@@ -261,6 +270,7 @@ and `history.txt`. Populate the known list with **Learn known here**; wipe eithe
 
 ## Contributing
 
+Run `bash tests/run_tests.sh` before sending a change (bash + awk only; no radio needed).
 See [`CONTRIBUTING.md`](CONTRIBUTING.md). Bug reports, new vendor/OUI mappings, and additional
 (responsibly-scoped) fingerprint signals are welcome.
 

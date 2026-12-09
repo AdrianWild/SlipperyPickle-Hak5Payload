@@ -45,13 +45,18 @@ The menu is a single scrollable list titled **Main Menu**. If the list is taller
 | Learn known here | Add every device currently around you to the known/authorised list, so they are hidden from the live radar, device picker, tag actions and Compare. No MAC typing. Devices with a randomized MAC and no name stay hidden until they rotate to a new MAC. |
 | Clear saved data | Wipe the cross-session history or the known-devices list (pick which). |
 | Stop & exit | Clean up and quit. |
+| Auto snapshot: OFF / N min | Take a snapshot automatically every 5, 15 or 30 minutes while the payload runs (labelled `auto` in the report). |
 | Active mode: OFF / ON | Toggle active (Stage 3) fingerprinting for this session. The label shows the current state; enabling it asks for confirmation. |
 
 In the live radar: the back control returns to the menu; the select control opens the **device
 detail** view for a highlighted device. Each row's radio flag is **`W`** (Wi-Fi), **`B`**
 (Bluetooth), or **`T`** (a Bluetooth tracker tag — AirTag, SmartTag, …), with the tag type shown
-as its label. When you open the details of a **`T`** device, closing the details takes you straight
-into its tag tools (Find / Ring / Read info); **Back** returns to the device list.
+as its label. Closing a device's details opens a short **action menu** for that device (**Back** is
+always pre-selected): every device offers **Mark as known (hide)**; a **`T`** device also offers its
+tag tools (Find / Ring / Read info); and, with active mode on, a **`B`** device offers Probe.
+
+The first time a tracker tag that reports it is **separated from its owner** appears, the radar
+prints a red line and vibrates (once per tag per session; `tagAlert=false` turns this off).
 
 ## A typical run
 
@@ -97,7 +102,7 @@ Select a device in the radar to see its identifiers:
 ## Tag tools
 
 In the radar, press the select control, pick a tracker tag (a **`T`** row) and close its details;
-the tag tools menu appears with these actions:
+its action menu includes these tag tools:
 
 - **Find (proximity)** — *passive, always available.* Shows a live getting-warmer/colder RSSI meter
   for that one tag, read from the passive feed (no connection). Walk around: `<<< WARMER` means you
@@ -115,10 +120,9 @@ the tag tools menu appears with these actions:
 
 ## Stage 3 (active) — the GATT probe
 
-With `activeFp=true`, opening a Bluetooth device's details from the radar (a **`B`** row) is followed
-by a small menu with **Probe (ACTIVE - connects)** and **Back** (Back is pre-selected). Probe connects
-to that device and reads its GATT device information and service UUIDs. With active mode off, the
-details screen just returns to the device list.
+With `activeFp=true`, the action menu after a Bluetooth device's details (a **`B`** row) gains
+**Probe (ACTIVE - connects)**. Probe connects to that device and reads its GATT device information
+and service UUIDs. With active mode off the item is not shown.
 
 Active actions (the probe, and a tag's Ring / Read info) are intrusive: they open a connection to
 the device, may be noticeable to it, and contend with the Bluetooth daemon. That is why they stay off
@@ -128,6 +132,32 @@ behind the `activeFp` switch. A tag's **Find** is passive and needs no active mo
 
 See the configuration table in the [README](../README.md#configuration) and the inline comments at
 the top of `payload.sh`.
+
+## Snapshots, labels and reports
+
+After a manual **Take snapshot** you are asked to label it (`(no label)` is pre-selected; the choices
+come from `snapLabels`). Compare lists each snapshot with its time, label and device count, and
+writes two files in the session folder: `identities_HHMMSS.txt` (the report shown on screen) and
+`identities_HHMMSS.csv` (the same results, one row per tracker / recurring device / cross-radio pair).
+
+## Known devices
+
+- **Learn known here** adds everything currently in view.
+- **Mark as known (hide)** in a device's action menu adds just that device.
+- Entries based on a raw MAC are forgotten after `knownMacDays` (randomized devices change MAC long
+  before then); hostname, BLE-name and fixed-MAC entries are kept until you clear the list.
+
+## Troubleshooting
+
+The Pineapple discards a payload's error output, so SlipperyPickle keeps its own in
+`loot/slipperypickle/error.log` (the last few hundred lines). If a menu or action silently does
+nothing, that file says why.
+
+## Tests
+
+`bash tests/run_tests.sh` checks the embedded awk programs and the list / known-device / compare
+logic against fixed inputs. It needs only bash and awk, touches no radio, and runs on the Pineapple
+(`bash run_tests.sh /path/to/payload.sh`) or on a desktop.
 
 ## Cleanup
 
