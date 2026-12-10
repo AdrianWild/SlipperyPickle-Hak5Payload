@@ -12,7 +12,7 @@ collect and passively sniffs the air. It does not transmit to or connect to any 
 device unless you explicitly enable active mode (see [Passive vs. active](#passive-vs-active)).
 It takes up to 10 seconds to start populating identifiers.
 
-> **Version:** `v20261208-rc2` (release candidate)
+> **Version:** `v20261209-rc7` (release candidate)
 
 ---
 
@@ -85,6 +85,19 @@ Every correlation signal is drawn from published academic research — see
 
 ---
 
+## Screenshots
+
+Captured from a WiFi Pineapple Pager with `tools/screenshot.sh`. Device addresses are blacked out.
+
+| | |
+|---|---|
+| ![Main menu](docs/img/menu.png)<br>**Main menu** | ![Live radar](docs/img/radar.png)<br>**Live radar** - signal bars, `W` / `B` / `T` flags, and a live alert for a tracker tag away from its owner |
+| ![Device list](docs/img/device-list.png)<br>**Device list** (GREEN from the radar) | ![Device details](docs/img/device-details.png)<br>**Device details** - here a Samsung SmartTag |
+| ![Device actions](docs/img/device-actions.png)<br>**Per-device actions** for a tracker tag | ![Snapshot label](docs/img/snapshot-label.png)<br>**Labelling a snapshot** |
+| ![Compare report](docs/img/compare-report.png)<br>**Compare report** - two tracker tags recurring across snapshots | |
+
+---
+
 ## Research implemented
 
 Each technique below is implemented in `payload.sh` and grounded in the cited work. *Stage* refers to
@@ -103,7 +116,7 @@ the [three-stage architecture](#how-it-works-three-stages): 1 = passive database
 | 8 | Advertised service-UUID identification | Zuo, Wen, Lin & Zhang, *Automatic Fingerprinting of Vulnerable BLE IoT Devices with Static UUIDs from Mobile Apps* | ACM CCS 2019 · DOI 10.1145/3319535.3354240 | Stage 1 — service UUIDs identify device types without connecting (e.g. Xiaomi MIoT `0xFE95`) |
 | 9 | Vendor / OS identification | Bluetooth SIG Assigned Numbers; IEEE OUI registry; Huawei CloudCampus & HarmonyOS docs | — | Stage 1 — company IDs / OUIs label devices and gate correlation (never a match key) |
 | 10 | Tracker-tag detection | Heinrich, Bittner & Hollick, *AirGuard – Protecting Android Users From Stalking Attacks By Apple Find My Devices* | [arXiv:2202.11813](https://arxiv.org/abs/2202.11813) (2022) · [code](https://github.com/seemoo-lab/AirGuard) | Stage 1 + radar `T` + Compare — AirTag / Find My / SmartTag / Tile / Chipolo / Pebblebee / Google FMDN byte rules, incl. "separated from owner" |
-| 11 | Standard tracker advertisement (DULT) | Ledvina et al. (Apple & Google), *Detecting Unwanted Location Trackers* | IETF Internet-Draft · [draft-ledvina-apple-google-unwanted-trackers](https://datatracker.ietf.org/doc/html/draft-ledvina-apple-google-unwanted-trackers-03) | Stage 1 — tags advertising service data `0xFCB2` are labelled `DULT-tag`, with "separated" read from the near-owner bit |
+| 11 | Standard tracker advertisement (DULT) | Ledvina, Lazarov, Detwiler & Polatkan (Apple & Google), *Detecting Unwanted Location Trackers Accessory Protocol* | IETF DULT working-group draft · [draft-ietf-dult-accessory-protocol-01](https://datatracker.ietf.org/doc/html/draft-ietf-dult-accessory-protocol-01) (Oct 2026; supersedes draft-ledvina-…-03) | Stage 1 — tags advertising service data `0xFCB2` are labelled `DULT-tag`, with "separated" read from the near-owner bit |
 | 12 | Persistence-based tag detection | Briggs & Geeng, *BLE-Doubt: Smartphone-Based Detection of Malicious Bluetooth Trackers* | IEEE SafeThings 2022 | Compare — flags tags / devices that persist across separated snapshots |
 | 13 | Cross-radio Wi-Fi ↔ Bluetooth co-presence | Longo, Redondi & Cesana, *Pairing Wi-Fi and Bluetooth MAC Addresses Through Passive Packet Capture* | Med-Hoc-Net 2018 | Compare — low-confidence pairing of one device's two radios by RSSI co-presence |
 | 14 | GATT service-UUID fingerprint | Celosia & Cunche, *Fingerprinting BLE Devices Based on the Generic Attribute Profile* | ACM IoT S&P 2019 · DOI 10.1145/3338507.3358617 | Stage 3 — **Probe** on a Bluetooth device's detail view |
@@ -230,6 +243,8 @@ touch:
 | `liveIe` | `true` | Enable the Stage 2 passive 802.11 fingerprint sniff. |
 | `histDays` | `14` | Cross-session history forgets an identity not seen for this many days (auto-expiry). |
 | `knownMacDays` | `14` | A learned raw MAC is forgotten after this many days (`0` = never). |
+| `tagHoldMins` | `20` | A rotating-address tag that keeps one address this long is flagged `[persistent]` and alerted like a separated tag (`0` = off). |
+| `rotationLog` | `true` | Log vanished randomized Bluetooth addresses and their possible successors (measurement only; totals appear in the Compare report). |
 | `tagAlert` | `true` | Vibrate + red radar line when a separated tracker tag first appears. |
 | `autoSnapMins` | `0` | Snapshot every N minutes (`0` = off; also set from the menu). |
 | `snapLabels` | `Home Work Car …` | Labels offered after a manual snapshot (empty = never ask). |

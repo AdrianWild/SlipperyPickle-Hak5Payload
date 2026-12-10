@@ -64,6 +64,9 @@ prints a red line and vibrates (once per tag per session; `tagAlert=false` turns
 2. **Snapshot** at your current location/time.
 3. **Move** — change location, or wait a meaningful interval.
 4. **Snapshot** again. Repeat for several separated snapshots (more snapshots = stronger signal).
+   Spacing matters: phones change their Bluetooth address every 7-20 minutes, so snapshots more
+   than ~20 minutes apart can only re-match a phone through a stable identity (name, hostname,
+   probed networks, fingerprint) - never through its random Bluetooth address alone.
 5. **Compare.** Read the report.
 
 ## Reading the report
@@ -121,7 +124,7 @@ its action menu includes these tag tools:
 ## Stage 3 (active) — the GATT probe
 
 With `activeFp=true`, the action menu after a Bluetooth device's details (a **`B`** row) gains
-**Probe (ACTIVE - connects)**. Probe connects to that device and reads its GATT device information
+**Probe (ACTIVE)**. Probe connects to that device and reads its GATT device information
 and service UUIDs. With active mode off the item is not shown.
 
 Active actions (the probe, and a tag's Ring / Read info) are intrusive: they open a connection to
@@ -140,18 +143,43 @@ come from `snapLabels`). Compare lists each snapshot with its time, label and de
 writes two files in the session folder: `identities_HHMMSS.txt` (the report shown on screen) and
 `identities_HHMMSS.csv` (the same results, one row per tracker / recurring device / cross-radio pair).
 
+## Tags that hold their address
+
+A tag near its owner changes address about every 15 minutes. A rotating-address tag (AirTag, Find
+My, DULT, Google) that keeps the **same** address for `tagHoldMins` (20) is shown as `[persistent]`
+and alerted like a separated tag, even if its status still says "near owner". Tile, Chipolo and
+SmartTag are not included in this rule.
+
+## Rotation experiment
+
+With `rotationLog=true` the session folder gets `rotation.log`, and Compare prints how many
+randomized Bluetooth addresses vanished and how many had exactly one possible successor. It is a
+measurement to judge whether address-rotation linking would be reliable where you are; nothing is
+linked on it.
+
 ## Known devices
 
-- **Learn known here** adds everything currently in view.
+- **Learn known here** adds everything currently in view **except tracker tags** - a tag is only
+  ever hidden deliberately, from its own details screen. The result screen says how many tags it
+  left out.
+- A Bluetooth name is stored as an identity only when one device in view carries it. Two identical
+  TVs or speakers are each hidden by address instead, so marking one never hides the other.
 - **Mark as known (hide)** in a device's action menu adds just that device.
-- Entries based on a raw MAC are forgotten after `knownMacDays` (randomized devices change MAC long
-  before then); hostname, BLE-name and fixed-MAC entries are kept until you clear the list.
+- Entries based on a raw MAC are forgotten `knownMacDays` after they were **last seen** (a device
+  that keeps one randomized MAC, like your phone on your own Wi-Fi, stays hidden; addresses that
+  have gone away expire); hostname, BLE-name and fixed-MAC entries are kept until you clear the list.
 
 ## Troubleshooting
 
 The Pineapple discards a payload's error output, so SlipperyPickle keeps its own in
 `loot/slipperypickle/error.log` (the last few hundred lines). If a menu or action silently does
 nothing, that file says why.
+
+## Screenshots
+
+`tools/screenshot.sh out.png [host]` (run on your computer, needs `ssh` and `python3`) saves the
+Pineapple's current screen as a 480x222 PNG. Check an image before sharing it: screens show real
+MAC addresses, hostnames and network names.
 
 ## Tests
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Title: SlipperyPickle
 # Author: SlipperyPickle contributors
-# Version: 20261208-rc2
+# Version: 20261209-rc7
 # Category: reconnaissance/fingerprinting
 # Platform: WiFi Pineapple
 #
@@ -35,7 +35,7 @@
 # ============================================================
 # CONFIG
 # ============================================================
-version="20261208-rc2"               # shown on the radar's top line so you can see which build is live
+version="20261209-rc7"               # shown on the radar's top line so you can see which build is live
 baseDir="/root/loot/slipperypickle"
 # --- Live radar (read recon.db + blue5.db) ---
 liveWifi=true              # include WiFi devices from recon.db (needs PineAP Recon running)
@@ -60,6 +60,13 @@ hideKnownLive=true         # also hide learned known/authorised devices from the
                            #   device picker and tag actions (Compare always hides them). false = show all.
 knownMacDays=14            # known list: a learned raw MAC (randomized devices rotate theirs) is forgotten
                            #   after this many days so stale entries do not pile up. 0 = keep forever.
+tagHoldMins=20             # a rotating-address tag (AirTag / Find My / DULT / Google) changes address every
+                           #   ~15 min near its owner, so one that keeps the SAME address this long is
+                           #   behaving as separated whatever its status bit says -> shown "[persistent]"
+                           #   and alerted like a separated tag (DULT accessory draft, sec. 3.5.1). 0 = off.
+rotationLog=true           # experiment (CrossLink, CCS 2026): log each randomized Bluetooth address that
+                           #   disappears and how many new addresses could be its successor. Measurement
+                           #   only - Compare prints the totals; nothing is linked on it.
 tagAlert=true              # live radar: vibrate + red line the first time a tracker tag that is
                            #   SEPARATED from its owner shows up (once per tag per session)
 autoSnapMins=0             # take a snapshot automatically every N minutes (0 = off). Also set from
@@ -104,10 +111,16 @@ ouiFile="/lib/hak5/oui.txt"; [ -f "$ouiFile" ] || ouiFile="/rom/lib/hak5/oui.txt
 
 isRandomMac() { printf '%s' "$1" | grep -qiE '^[0-9A-F][2367ABEF]:'; }
 
-# Read-only sqlite query: dbQuery <db> <sql>. The recon daemons write their DBs live, so a
-# read can hit "database is locked" - wait up to 3 s for the lock. Returns non-zero on any
-# failure (locked, damaged, timeout) so callers can WARN instead of silently using no data.
-dbQuery() { timeout 10 sqlite3 -cmd ".timeout 3000" -separator '|' "$1" "$2" 2>/dev/null; }
+# Read-only sqlite query: dbQuery <db> <sql>. PineAP's recon daemons write these databases live
+# and hold them locked for several seconds at a time (measured: about 1 read in 10 hits "database
+# is locked", in runs). So: try a normal read, waiting 1.5 s for the lock; if that fails, read the
+# file WITHOUT locking (immutable=1) - it returns the last committed data and neither waits for
+# nor delays the daemon. Non-zero only when both attempts fail, i.e. the database really cannot
+# be read (missing, or PineAP Recon not running).
+dbQuery() {
+    timeout 10 sqlite3 -cmd ".timeout 1500" -separator '|' "$1" "$2" 2>/dev/null \
+      || timeout 10 sqlite3 -separator '|' "file:$1?immutable=1" "$2" 2>/dev/null
+}
 
 # recon.db query with one retry. Output is buffered, so a failed attempt never leaks partial rows.
 reconQuery() {
@@ -121,15 +134,24 @@ vibrate() { local n="${1:-1}" i=0; while [ "$i" -lt "$n" ]; do
     echo 1 >/sys/class/gpio/vibrator/value 2>/dev/null; sleep 0.15
     echo 0 >/sys/class/gpio/vibrator/value 2>/dev/null; sleep 0.1; i=$((i+1)); done; }
 
+# Stop the Stage-2 sniffer this payload started - and only that one. (This used to be
+# "killall tcpdump", which also killed any capture the operator or another payload was running.)
+killOurSniffer() {
+    local pid
+    for pid in $(ps w 2>/dev/null | awk '/[t]cpdump/ && /-e -xx -s 0 -l/ && /probe-req/ {print $1}'); do kill "$pid" 2>/dev/null; done
+}
+
 cleanup() {
     # Only tear down if WE own the lock. A second copy that refused to start must not kill the
     # running instance's tcpdump/etc or clear its state when its own EXIT trap fires.
     [ "$weOwnLock" = 1 ] || return 0
-    killall tcpdump 2>/dev/null
+    killOurSniffer
     echo 0 >/sys/class/gpio/vibrator/value 2>/dev/null
     LED OFF
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT       # a signal must end the payload (the EXIT trap then cleans up); without
+trap 'exit 143' TERM      # the exit it used to clean up and then carry on running, half-dead
 
 # The device's "working..." indicator around a slow step: spinStart "text" ... spinStop
 spinId=""
@@ -175,10 +197,16 @@ histFile="$baseDir/history.txt"                     # token<TAB>firstSeen<TAB>la
 alertedTags="/tmp/slipperypickle_alerted"           # MACs of separated tags already alerted this session
 snapLockDir="/tmp/slipperypickle_snaplock"          # held while a snapshot / learn builds its records
 autoSnapPid=""                                      # background auto-snapshot loop (if enabled)
+rotLogFile=""                                       # set at launch when rotationLog=true (session folder)
 lockFile="/tmp/slipperypickle.lock"                 # single-instance guard (holds our PID)
 weOwnLock=""                                        # set to 1 once we acquire the lock; gates cleanup
 ieIface=""                                         # chosen at startup: the monitor iface that is UP
 colPid=""; renPid=""; fpcapPid=""
+# The Pineapple can stop a payload with a hard kill, which runs no clean-up. Each background loop
+# therefore checks that the main process ($mainPid) is still alive and ends itself if not -
+# otherwise an old collector keeps running, feeding the next run's list and printing on its screen.
+mainPid=$$
+parentGone() { ! kill -0 "$mainPid" 2>/dev/null; }
 
 # Background: feed WiFi (recon.db) + BT (blue5.db) observations into $obs.
 # Both radios are read from the two recon daemons' own sqlite DBs - we never scan.
@@ -189,18 +217,20 @@ colPid=""; renPid=""; fpcapPid=""
 # to it and it appends decoded rows to $obs. See $collectorAwk (written at startup).
 bgCollector() {
     local now cut w b wfail=0 bfail=0
-    coproc awkCo { awk -v OUIFILE="$ouiFile" -v OBS="$obs" -f "$trackerAwk" -f "$collectorAwk"; }
+    coproc awkCo { awk -v OUIFILE="$ouiFile" -v OBS="$obs" -v HOLD="$(( ${tagHoldMins:-0} * 60 ))" -v ROTLOG="$rotLogFile" -f "$trackerAwk" -f "$collectorAwk"; }
     while :; do
+        parentGone && exit 0
         now=$(date +%s); cut=$((now - stale)); w=""; b=""
-        # A failed read (DB locked / damaged) must not pass silently: after 5 failed passes in
-        # a row, say so once on the radar. The counter resets on the next good read.
+        # dbQuery already rides out the daemon's lock bursts. Only if a database stays unreadable
+        # for 30 passes in a row (about a minute) is something really wrong - say so once then.
+        # The counter resets on the next good read.
         if [ "$liveWifi" = true ]; then
             if w=$(dbQuery "$reconDb" "SELECT 'W', max(time), mac, signal, freq FROM wifi_device WHERE time>=$cut GROUP BY mac;"); then wfail=0
-            else wfail=$((wfail+1)); [ "$wfail" -eq 5 ] && LOG yellow "WARNING: recon.db unreadable (locked or damaged) - WiFi list is stale."; fi
+            else wfail=$((wfail+1)); [ "$wfail" -eq 30 ] && LOG yellow "Wi-Fi database unreadable for a minute - is PineAP Recon still running?"; fi
         fi
         if [ "$liveBle" = true ] && [ -f "$blue5Db" ]; then
-            if b=$(dbQuery "$blue5Db" "SELECT 'B', max(last_seen), mac, rssi, company, replace(replace(replace(CAST(name AS TEXT),char(10),' '),char(13),' '),'|','/'), hex(mfr), hex(svcd), ifnull(svc16,'') FROM bt_device WHERE last_seen>=$cut GROUP BY mac;"); then bfail=0
-            else bfail=$((bfail+1)); [ "$bfail" -eq 5 ] && LOG yellow "WARNING: blue5.db unreadable (locked or damaged) - Bluetooth list is stale."; fi
+            if b=$(dbQuery "$blue5Db" "SELECT 'B', max(last_seen), mac, rssi, company, replace(replace(replace(CAST(name AS TEXT),char(10),' '),char(13),' '),'|','/'), hex(mfr), hex(svcd), ifnull(svc16,''), max(le_random) FROM bt_device WHERE last_seen>=$cut GROUP BY mac;"); then bfail=0
+            else bfail=$((bfail+1)); [ "$bfail" -eq 30 ] && LOG yellow "Bluetooth database unreadable for a minute - is PineAP Recon still running?"; fi
         fi
         {
           [ -n "$w" ] && printf '%s\n' "$w"
@@ -224,6 +254,7 @@ bgFpcap() {
     [ "$liveIe" = true ] || return
     [ -n "$ieIface" ] || return
     command -v tcpdump >/dev/null 2>&1 || return
+    ( while ! parentGone; do sleep 5; done; killOurSniffer ) &     # stop the sniffer if the payload is hard-killed
     tcpdump -i "$ieIface" -e -xx -s 0 -l 'type mgt subtype probe-req' 2>/dev/null \
       | awk -v SEQF="$seqf" -f "$fpcapAwk" >> "$iefp" 2>/dev/null
 }
@@ -282,8 +313,8 @@ liveFrame() {
           if($9!=""){ src="TAG"; label=$9 }      # obs field 9 = tracker-tag type
           printf "%03d|%s|%s|%s|%s\n", sortKey, rssi, $2, src, label }
         END{ if(total==0) stats="0 dev"
-             else stats=sprintf("%d dev  2.4:%d%% 5:%d%% 6:%d%% BT:%d%%", total, g24*100/total, g5*100/total, g6*100/total, bt*100/total)
-             if(hidden>0) stats=stats sprintf("  (%d known hidden)", hidden)
+             else stats=sprintf("%d dev 2.4:%d%% 5:%d%% 6:%d%% BT:%d%%", total, g24*100/total, g5*100/total, g6*100/total, bt*100/total)
+             if(hidden>0) stats=stats sprintf(" +%d known", hidden)      # known devices hidden from the list
              print "~STATS|" stats }' \
       | LC_ALL=C sort -r \
       | awk -F'|' 'NR==1 && /^~STATS/ { print "#STATS|" substr($0,8); next } { print $2"|"$3"|"$4"|"$5 }'
@@ -294,13 +325,17 @@ liveSnapshotRows() { liveFrame | sed 1d; }                   # device rows only
 
 # Live alert: the first time a tracker tag that reports "separated from its owner" appears, say so.
 checkTagAlerts() {   # rows ("RSSI|MAC|SRC|LABEL" lines)
-    local sig mac src lbl
+    local sig mac src lbl why
     while IFS='|' read -r sig mac src lbl; do
         [ "$src" = "TAG" ] || continue
-        case "$lbl" in *separated*) ;; *) continue ;; esac
+        case "$lbl" in
+            *separated*)  why="away from its owner" ;;
+            *persistent*) why="same address ${tagHoldMins}+ min (acts separated)" ;;
+            *) continue ;;
+        esac
         grep -qx "$mac" "$alertedTags" 2>/dev/null && continue
         echo "$mac" >> "$alertedTags"
-        LOG red "!! TRACKER TAG away from its owner: ${lbl} ${mac: -8} (${sig} dBm)"
+        LOG red "!! TRACKER TAG $why: ${lbl} ${mac: -8} (${sig} dBm)"
         LOG red "   GREEN > pick its T row > Find to walk it down."
         vibrate 3
     done <<ALERTEOF
@@ -312,13 +347,14 @@ ALERTEOF
 bgRenderer() {
     local frame stats allRows rows sig mac src lbl bar disp tag rb sigkey lastSig="__init__" lastEmit=0 now
     while :; do
+        parentGone && exit 0
         if [ -f "$pause" ]; then sleep 0.4; continue; fi
         frame=$(liveFrame)                                  # one pass: header stats + sorted rows
         stats=${frame%%$'\n'*}; stats=${stats#'#STATS|'}
         case "$frame" in *$'\n'*) allRows=${frame#*$'\n'} ;; *) allRows="" ;; esac
         rows=$(printf '%s\n' "$allRows" | head -n "$maxRows")
         if [ "$tagAlert" = true ]; then
-            case "$allRows" in *"|TAG|"*separated*) checkTagAlerts "$allRows" ;; esac
+            case "$allRows" in *"|TAG|"*separated*|*"|TAG|"*persistent*) checkTagAlerts "$allRows" ;; esac
         fi
         # The payload LOG is an append-only log with NO screen-clear, and every LOG call forks
         # hak5cmd, so repainting a full frame every tick floods the log and pins the CPU (that is
@@ -341,7 +377,9 @@ RENDEREOF
         lastSig="$sigkey"; lastEmit="$now"
         # Emit one compact frame: header (delimits frames) + rows, NO blank-line padding
         # (padding only adds lines to an append-only log, it clears nothing).
-        LOG cyan "v$version $stats"
+        # Header must fit the 52-character screen on ONE line, so it carries only the build tag
+        # (the part after the date, e.g. "rc5"); the full version is in the launch banner.
+        LOG cyan "${version##*-} $stats"
         [ -z "$allRows" ] && [ ! -s "$obs" ] && LOG "   waiting for devices (the first ones take ~10 s)..."
         while IFS='|' read -r sig mac src lbl; do
             [ -z "$mac" ] && continue
@@ -434,6 +472,7 @@ snapshotAndClear() {   # [auto]  - "auto" = called by the timer: no spinner, no 
     buildRecords "$out"
     spinStop
     deviceCount=$(wc -l < "$out" | tr -d ' ')
+    [ "$mode" = auto ] || pruneKnown      # refresh known raw MACs still in view (before the list clears)
     : > "$obs"
     snapUnlock
     if [ "$mode" = auto ]; then label="auto"; else label=$(pickSnapLabel); fi
@@ -441,7 +480,7 @@ snapshotAndClear() {   # [auto]  - "auto" = called by the timer: no spinner, no 
     LED GREEN; vibrate 1
     LOG green ">>> Snapshot #$snapCount${label:+ [$label]} saved ($deviceCount devices). List cleared."
     if [ -n "$warn" ]; then
-        echo "Snapshot #$snapCount is missing:$warn (database locked or damaged at the time)" >> "$sessionDir/warnings.txt"
+        echo "Snapshot #$snapCount is missing:$warn (that database read failed at the time)" >> "$sessionDir/warnings.txt"
         LOG yellow "WARNING: snapshot #$snapCount is missing:$warn"
     fi
 }
@@ -449,7 +488,12 @@ snapshotAndClear() {   # [auto]  - "auto" = called by the timer: no spinner, no 
 # Timer-driven snapshots: every <mins> minutes, if any device is in view.
 bgAutoSnap() {   # mins
     local mins="$1"
-    while :; do sleep $(( mins * 60 )); [ -s "$obs" ] && snapshotAndClear auto; done
+    local waited
+    while :; do
+        waited=0          # sleep in 10 s steps so the loop notices quickly when the payload has gone
+        while [ "$waited" -lt $(( mins * 60 )) ]; do parentGone && exit 0; sleep 10; waited=$((waited+10)); done
+        [ -s "$obs" ] && snapshotAndClear auto
+    done
 }
 startAutoSnap() {
     [ -n "$autoSnapPid" ] && kill "$autoSnapPid" 2>/dev/null; autoSnapPid=""
@@ -474,9 +518,14 @@ setAutoSnap() {
 # timestamp on R: lines are stamped now.
 pruneKnown() {
     [ -f "$knownFile" ] || return 0
-    awk -F'\t' -v NOW="$(date +%s)" -v DAYS="${knownMacDays:-0}" '
+    awk -F'\t' -v NOW="$(date +%s)" -v DAYS="${knownMacDays:-0}" -v liveFeed="$obs" '
+        BEGIN{ # MACs in view right now: a raw-MAC entry that is still being seen is still in use
+               # (e.g. your phone keeps one randomized MAC per Wi-Fi network - RFC 9724), so its
+               # date is refreshed and only addresses that have really gone away expire.
+               while((getline row < liveFeed) > 0){ split(row, field, "|"); if(field[2]!="") inView["R:" field[2]]=1 }
+               close(liveFeed) }
         $1=="" { next }
-        $1 ~ /^R:/ { learned=$2+0; if(learned==0) learned=NOW
+        $1 ~ /^R:/ { learned=$2+0; if(learned==0 || ($1 in inView)) learned=NOW
                      if(!($1 in stamp) || learned>stamp[$1]) stamp[$1]=learned; next }
         { stable[$1]=1 }
         END{ cutoff=NOW-DAYS*86400
@@ -494,8 +543,12 @@ markKnown() {   # mac
                  if(nf>=4 && toupper(lease[2])==M && lease[4]!="*") host=tolower(lease[4]) }
                close(leaseFile) }
         $2==M { if($6!="") company=$6; if($7!="") name=$7; src=$4 }
+        $6!="" && $7!="" { carries[$6 ":" tolower($7) SUBSEP $2]=1 }
         END{ printf "R:%s\t%s\n", M, NOW
-             if(company!="" && name!="") print "B:" company ":" tolower(name)
+             # the name is only an identity if no OTHER device in view carries the same one
+             sameName=0; wanted=company ":" tolower(name) SUBSEP
+             for(holder in carries) if(index(holder, wanted)==1) sameName++
+             if(company!="" && name!="" && sameName<=1) print "B:" company ":" tolower(name)
              if(host!="") print "H:" host
              if(src=="WIFI" && substr(M,2,1) !~ /[2367ABEF]/) print "M:" M }
     ' "$obs" >> "$knownFile"
@@ -511,7 +564,7 @@ markKnown() {   # mac
 # name are hidden too, until they rotate to a new address.
 learnKnown() {
     LED AMBER; LOG blue "Learning current devices as known/authorized..."
-    local tmp="/tmp/sp_learn.$$" deviceCount before after
+    local tmp="/tmp/sp_learn.$$" deviceCount before after tagsSkipped=0 tagNote=""
     before=$([ -f "$knownFile" ] && wc -l < "$knownFile" || echo 0)
     snapLock || { LOG yellow "Busy - a snapshot is still being saved. Try again."; LED BLUE; return; }
     spinStart "Learning devices around you..."
@@ -519,17 +572,29 @@ learnKnown() {
     snapUnlock
     spinStop
     deviceCount=$(wc -l < "$tmp")
-    awk -F'|' -v NOW="$(date +%s)" '{ mac=$2; rnd=$3; bleco=$7; blen=$8; host=$10
-        if(host!="" && host!="*") print "H:" tolower(host)
-        if(bleco!="" && blen!="")  print "B:" bleco ":" tolower(blen)
-        if(mac!="" && rnd=="0")     print "M:" mac
-        if(mac!="")                 printf "R:%s\t%s\n", mac, NOW }' "$tmp" >> "$knownFile"
+    # Tracker tags are never bulk-learned: a tag planted on you would be whitelisted along with your
+    # own devices. (Hide one deliberately from its details -> "Mark as known".) A Bluetooth name
+    # carried by more than one device in view is not written either - it would hide them all.
+    tagsSkipped=$(awk -F'|' '$9 ~ /AirTag|FindMy-tag|SmartTag|Tile|Chipolo|Pebblebee|Google-FMDN|DULT-tag/' "$tmp" | wc -l | tr -d ' ')
+    awk -F'|' -v NOW="$(date +%s)" '
+        { count++; mac[count]=$2; rnd[count]=$3; company[count]=$7; name[count]=$8; model[count]=$9; host[count]=$10
+          if($7!="" && $8!="") holders[$7 ":" tolower($8)]++ }
+        END{ for(i=1; i<=count; i++){
+               if(model[i] ~ /AirTag|FindMy-tag|SmartTag|Tile|Chipolo|Pebblebee|Google-FMDN|DULT-tag/) continue
+               if(host[i]!="" && host[i]!="*") print "H:" tolower(host[i])
+               if(company[i]!="" && name[i]!="" && holders[company[i] ":" tolower(name[i])]==1) print "B:" company[i] ":" tolower(name[i])
+               if(mac[i]!="" && rnd[i]=="0") print "M:" mac[i]
+               if(mac[i]!="") printf "R:%s\t%s\n", mac[i], NOW } }' "$tmp" >> "$knownFile"
+    deviceCount=$(( deviceCount - tagsSkipped ))
     rm -f "$tmp"
     pruneKnown      # dedupe + expire old raw-MAC entries (rewrites via a temp file; busybox sort has no -o)
     after=$(wc -l < "$knownFile" 2>/dev/null)
     LED GREEN; vibrate 1
+    [ "${tagsSkipped:-0}" -gt 0 ] && tagNote="
+$tagsSkipped tracker tag(s) in view were NOT learned - if one is yours, open its details and
+choose Mark as known."
     PROMPT "Learned ${deviceCount:-0} devices as known (${before:-0} -> ${after:-0} entries).
-They are now hidden from the live list and from Compare.
+They are now hidden from the live list and from Compare.$tagNote
 (A device with a randomized MAC and no name stays hidden only until it rotates to a new MAC;
 those raw-MAC entries are forgotten after $knownMacDays days.
 Undo with Clear saved data -> Known-devices list.)"
@@ -573,7 +638,7 @@ doCompare() {
     # cross-radio pass (Longo 2018) that skips access points. See $cmpAwk.
     awk -F'|' -v TH="$matchThreshold" -v NS="$snapCount" -v TOL="$rssiTol" \
         -v XMIN="$xcorrMin" -v CMN="$pnlCommon" -v FCM="$fpCommon" -v XCAP="$xcorrCap" \
-        -v KNOWN="$knownFile" -v HIST="$histFile" -v NOW="$(date +%s)" \
+        -v KNOWN="$knownFile" -v HIST="$histFile" -v COUNTED="$sessionDir/history_counted.txt" -v NOW="$(date +%s)" \
         -f "$cmpAwk" "$master" > "${master}.out"
 
     local flagged xcount tcount tsep kcount TAB; TAB=$(printf '\t')
@@ -615,6 +680,12 @@ doCompare() {
             printf '%-6s %-20s %-6s %-4s %-6s %-4s %s\n' "$sn" "${lbl:0:20}" "${os:0:6}" "$rd" "$dwm" "$hist" "$mc"
         done
         echo
+        if [ -s "$sessionDir/rotation.log" ]; then
+            echo "-- Bluetooth address-rotation experiment (measurement only, nothing is linked) --"
+            awk -F'|' '{ total++; if($4==1) one++; else if($4==0) none++; else many++ }
+                END{ printf "   %d randomized addresses vanished: %d had exactly one possible successor,\n   %d had none, %d had several. (One = linking would be unambiguous here.)\n", total, one, none, many }' "$sessionDir/rotation.log"
+            echo
+        fi
         echo "-- Cross-radio candidates (WiFi+BT co-present - LOW confidence) --"
         if [ "${xcount:-0}" -gt 0 ]; then
             printf '%-7s %-5s %-18s %-18s %s\n' "CO-SEEN" "~dB" "WiFi-id" "BT-id" "MAC w / b"
@@ -645,14 +716,20 @@ doCompare() {
     awk -F'\t' '$1=="k"{print $2}' "${master}.out" | sort -u > "${master}.tok"
     # Read the existing history in BEGIN (robust to an empty/missing file - the FNR==NR idiom
     # breaks when the first file is empty), fold in this session's tokens, expire old entries.
-    awk -v NOW="$(date +%s)" -v DAYS="$histDays" -v HF="$histFile" '
+    # A token is counted once per SESSION, however many times Compare is run in it
+    # ($sessionDir/history_counted.txt remembers the tokens this session has already added).
+    awk -v NOW="$(date +%s)" -v DAYS="$histDays" -v HF="$histFile" -v CF="$sessionDir/history_counted.txt" '
         BEGIN{ while((getline L < HF)>0){ n=split(L,A,"\t"); if(n>=4 && A[1]!=""){
-                 f[A[1]]=A[2]; l[A[1]]=A[3]; s[A[1]]=A[4] } } close(HF) }
-        { t=$0; if(t==""){next} if(t in f){ l[t]=NOW; s[t]=s[t]+1 }
+                 f[A[1]]=A[2]; l[A[1]]=A[3]; s[A[1]]=A[4] } } close(HF)
+               while((getline L < CF)>0) counted[L]=1; close(CF) }
+        { t=$0; if(t==""){next}
+          if(t in f){ l[t]=NOW; if(!(t in counted)) s[t]=s[t]+1 }
           else { f[t]=NOW; l[t]=NOW; s[t]=1 } }
         END{ cut=NOW-DAYS*86400
           for(t in f){ if(l[t]+0>=cut) printf "%s\t%s\t%s\t%s\n", t, f[t], l[t], s[t] } }
     ' "${master}.tok" > "${histFile}.new" 2>/dev/null && mv "${histFile}.new" "$histFile"
+    cat "${master}.tok" >> "$sessionDir/history_counted.txt"
+    sort -u "$sessionDir/history_counted.txt" > "${master}.cnt" && mv "${master}.cnt" "$sessionDir/history_counted.txt"
     rm -f "$master" "${master}.out" "${master}.tok"
 
     spinStop
@@ -686,20 +763,25 @@ $report"
 detailLine() { [ -n "$2" ] && details="$details
 $1: $2"; }
 showDeviceDetailLive() {   # mac [radio]
-    local mac="$1" radio="$2" rnd vendor company name rssi src freq band details=""
+    local mac="$1" radio="$2" rnd vendor company name rssi src freq liveTag band details=""
     local nkey pnl2 fp2 seq2 host2 btrow lerand2 decoded dtype2 os2 battery2 wantWifi=1 wantBt=1
     # A Wi-Fi device needs no Bluetooth lookup and vice versa - skipping the other radio's database
     # scan is what makes this screen open quickly. (Unknown radio: look up both.)
     case "$radio" in WIFI*|PINEAP*) wantBt=0 ;; TAG*|BLE*|BTC*) wantWifi=0 ;; esac
     nkey=$(printf '%s' "$mac" | tr -d ':' | tr 'a-f' 'A-F')
-    if isRandomMac "$mac"; then rnd="randomized/private"; else rnd="global (real)"; fi
     # what the live feed currently holds for this MAC
-    IFS='|' read -r vendor company name rssi src freq <<LIVEEOF
+    IFS='|' read -r vendor company name rssi src freq liveTag <<LIVEEOF
 $(awk -F'|' -v M="$mac" '$2==M { if($5!="" && $5!="?") ven=$5; if($6!="") co=$6; if($7!="") nm=$7
-        if($3!="" && $3!="-99") rssi=$3; src=$4; if($8+0>0) freq=$8 }
-      END{ print ven "|" co "|" nm "|" rssi "|" src "|" freq }' "$obs")
+        if($3!="" && $3!="-99") rssi=$3; src=$4; if($8+0>0) freq=$8; tagType=$9 }
+      END{ print ven "|" co "|" nm "|" rssi "|" src "|" freq "|" tagType }' "$obs")
 LIVEEOF
     [ -n "$src" ] || { if [ "$wantWifi" = 0 ]; then src=BLE; else src=WIFI; fi; }
+    # The "second hex digit" rule for a randomized MAC only holds for Wi-Fi. For Bluetooth the
+    # address type comes from blue5 (the BT-addr line below), so no Wi-Fi-style line is shown.
+    case "$src" in
+        BLE*|BTC*) rnd="" ;;
+        *) if isRandomMac "$mac"; then rnd="(randomized/private)"; else rnd="(global / real)"; fi ;;
+    esac
     # Probed-SSID list (PNL) - the anti-randomization WiFi identity
     [ "$wantWifi" = 1 ] && pnl2=$(reconQuery "SELECT group_concat(DISTINCT CAST(ssid AS TEXT)) FROM ssid WHERE type IN (4,5) AND CAST(ssid AS TEXT)<>'' AND wifi_device IN (SELECT hash FROM wifi_device NOT INDEXED WHERE upper(replace(mac,':',''))='$nkey');")
     # BT: le_random (trackable?) + raw manufacturer / service data
@@ -732,14 +814,15 @@ LIVEEOF
     [ -n "$company$name" ] && detailLine "BLE" "$company $name"
     detailLine "Signal" "${rssi:+$rssi dBm}"; detailLine "Seen via" "$src"; detailLine "Band" "$band"
     detailLine "Type" "$dtype2";    detailLine "Battery" "$battery2"
+    case "$liveTag" in *persistent*) detailLine "Address" "unchanged ${tagHoldMins}+ min - behaves like a tag away from its owner" ;; esac
     [ "$lerand2" = "0" ] && detailLine "BT-addr" "PUBLIC (stable - trackable)"
     [ "$lerand2" = "1" ] && detailLine "BT-addr" "random (rotates)"
     detailLine "Hostname" "$host2"; detailLine "WiFi-FP" "${fp2:0:46}"
     detailLine "WiFi-seq" "${seq2:+$seq2 (802.11 seqno; adjacent seq on another MAC = same device)}"
     detailLine "Probed(PNL)" "$pnl2"
     PROMPT "== Device identifiers ==
-MAC: $mac
-($rnd)$details"
+MAC: $mac${rnd:+
+$rnd}$details"
 }
 
 # Device picker (pop-up list). GREEN opens identifiers, RED backs out.
@@ -753,11 +836,11 @@ deviceBrowser() {
             [ "$sig" -gt -200 ] 2>/dev/null || sig="--"
             radioFlag "$src"
             macs+=("$mac"); srcs+=("$src"); lbls+=("$lbl")   # full MAC + type for the detail view
-            rows+=("$(printf '%4s %s %s %s' "$sig" "$tag" "${mac: -8}" "${lbl:0:12}")")
+            rows+=("$(printf '%4s %s %s %s' "$sig" "$tag" "${mac: -8}" "${lbl:0:7}")")   # a pop-up row shows 23 characters
         done < <(liveSnapshotRows)
         if [ ${#rows[@]} -eq 0 ]; then PROMPT "No devices in view.
 Let it scan a few seconds, then try again."; return; fi
-        pick=$(LIST_PICKER "Devices (GREEN=view RED=back)" "${rows[@]}" "${rows[0]}") || return
+        pick=$(LIST_PICKER "Devices" "${rows[@]}" "${rows[0]}") || return
         # map the chosen compact row back to its full MAC / type / label
         selMac=""; selSrc=""; selLbl=""; i=0
         while [ $i -lt ${#rows[@]} ]; do
@@ -781,7 +864,7 @@ radar() {
         btn=$(WAIT_FOR_INPUT)
         case "$btn" in
             B|BACK)              # RED -> back to menu (scanning keeps running)
-                kill "$renPid" 2>/dev/null; renPid=""; touch "$pause"; return ;;
+                kill "$renPid" 2>/dev/null; renPid=""; touch "$pause"; pruneKnown; return ;;
             A|RIGHT)             # GREEN -> view device identifiers, then resume radar
                 kill "$renPid" 2>/dev/null; renPid=""; touch "$pause"
                 deviceBrowser
@@ -997,6 +1080,7 @@ an encrypted identifier. Blank fields = tag refused the connection / not separat
 bgFinder() {   # mac lbl
     local mac="$1" lbl="$2" r last="" bar arrow rb lastrb="__" now lastEmit=0
     while :; do
+        parentGone && exit 0
         [ -f "$pause" ] && { sleep 0.4; continue; }
         r=$(awk -F'|' -v M="$mac" '$2==M && $3 ~ /^-[0-9]+$/ {v=$3} END{print v}' "$obs" 2>/dev/null)
         now=$(date +%s)
@@ -1043,16 +1127,16 @@ deviceActions() {   # mac src lbl
     while true; do
         options=()
         case "$src" in
-            TAG*)      options+=("Find (proximity, passive)" "Ring (ACTIVE)" "Read info (ACTIVE)") ;;
-            BLE*|BTC*) [ "$activeFp" = true ] && options+=("Probe (ACTIVE - connects)") ;;
+            TAG*)      options+=("Find (passive)" "Ring (ACTIVE)" "Read info (ACTIVE)") ;;
+            BLE*|BTC*) [ "$activeFp" = true ] && options+=("Probe (ACTIVE)") ;;
         esac
         options+=("Mark as known (hide)" "Back")
         act=$(LIST_PICKER "Device ${mac: -8}" "${options[@]}" "Back") || return
         case "$act" in
-            "Find (proximity, passive)") findTag "$mac" "$lbl" ;;
+            "Find (passive)") findTag "$mac" "$lbl" ;;
             "Ring (ACTIVE)")             if [ "$activeFp" = true ]; then ringSelected "$mac" "$lbl"; else activeOffMsg; fi ;;
             "Read info (ACTIVE)")        if [ "$activeFp" = true ]; then readTagInfo "$mac" "$lbl"; else activeOffMsg; fi ;;
-            "Probe (ACTIVE - connects)") probeDevice "$mac" ;;
+            "Probe (ACTIVE)") probeDevice "$mac" ;;
             "Mark as known (hide)")      markKnown "$mac"; return ;;
             *)                           return ;;
         esac
@@ -1072,8 +1156,8 @@ deviceActions() {   # mac src lbl
 # activeFp so the change persists for the rest of the session.
 enableActive() {
     local c
-    c=$(LIST_PICKER "Enable ACTIVE mode?" "Yes - connect to devices (ACTIVE)" "No - stay passive" "No - stay passive")
-    [ "$c" = "Yes - connect to devices (ACTIVE)" ] || { LOG green "Stayed passive (Stages 1-2 only)."; return; }
+    c=$(LIST_PICKER "Enable ACTIVE mode?" "Yes - go ACTIVE" "No - stay passive" "No - stay passive")
+    [ "$c" = "Yes - go ACTIVE" ] || { LOG green "Stayed passive (Stages 1-2 only)."; return; }
     activeFp=true
     LOG red "ACTIVE mode ON - device details now offer Probe (Bluetooth) and a tag's Ring / Read info."
 }
@@ -1081,7 +1165,7 @@ enableActive() {
 menu() {
     local choice modeItem autoItem
     while true; do
-        if [ "$activeFp" = true ]; then modeItem="Active mode: ON (disable)"; else modeItem="Active mode: OFF (enable)"; fi
+        if [ "$activeFp" = true ]; then modeItem="Active mode: ON"; else modeItem="Active mode: OFF"; fi
         if [ "${autoSnapMins:-0}" -gt 0 ] 2>/dev/null; then autoItem="Auto snapshot: ${autoSnapMins} min"; else autoItem="Auto snapshot: OFF"; fi
         # Flat, titled, SCROLLABLE list - scroll down to reach items below the screen. Per-device
         # actions (Bluetooth probe, tag Find / Ring / Read info) live on each device's detail view.
@@ -1092,10 +1176,10 @@ menu() {
             "Compare snapshots")          doCompare ;;
             "Learn known here")           learnKnown ;;
             "Clear saved data")           clearHistory ;;
-            "Active mode: OFF (enable)")  enableActive ;;
-            "Active mode: ON (disable)")  activeFp=false; LOG green "ACTIVE mode OFF - passive only (Stages 1-2)." ;;
+            "Active mode: OFF")           enableActive ;;
+            "Active mode: ON")            activeFp=false; LOG green "ACTIVE mode OFF - passive only (Stages 1-2)." ;;
             "Auto snapshot: "*)           setAutoSnap ;;
-            "Stop & exit")                LOG green "Stopping SlipperyPickle."; cleanupLive; cleanup; exit 0 ;;
+            "Stop & exit")                LOG green "Stopping SlipperyPickle."; pruneKnown; cleanupLive; cleanup; exit 0 ;;
         esac
     done
 }
@@ -1120,6 +1204,10 @@ if [ -f "$lockFile" ] && kill -0 "$(cat "$lockFile" 2>/dev/null)" 2>/dev/null; t
     exit 1
 fi
 echo $$ > "$lockFile"; weOwnLock=1
+# No other instance is alive (checked above), so any collector / parser / sniffer still running
+# belongs to an earlier run that was killed without clean-up. Stop them before starting our own.
+for stalePid in $(ps w 2>/dev/null | grep -E '[O]BS=/tmp/slipperypickle_obs|[s]lipperypickle_fp[.]awk' | awk '{print $1}'); do kill "$stalePid" 2>/dev/null; done
+killOurSniffer
 
 : > "$obs"; rm -f "$pause" "$alertedTags"; rmdir "$snapLockDir" 2>/dev/null
 pruneKnown        # drop expired raw-MAC entries from the known list
@@ -1131,15 +1219,15 @@ cleanupLive() {
     kill "$colPid" "$renPid" "$fpcapPid" "$autoSnapPid" 2>/dev/null
     # stop the resident collector + fp-parser awks (killing the parent closes their stdin so
     # they EOF, but match by name too so a stray never leaks an OUI/parser awk across relaunches).
-    for p in $(ps w 2>/dev/null | grep -E '[s]lipperypickle_(collector|fp).awk' | awk '{print $1}'); do
+    for p in $(ps w 2>/dev/null | grep -E '[O]BS=/tmp/slipperypickle_obs|[s]lipperypickle_fp[.]awk' | awk '{print $1}'); do
         kill "$p" 2>/dev/null
     done
-    killall tcpdump 2>/dev/null           # the Stage-2 IE sniffer
+    killOurSniffer                        # the Stage-2 IE sniffer (ours only)
     rm -f "$pause" "$obs" "$obs.t" "$trackerAwk" "$collectorAwk" "$fpcapAwk" "$snapAwk" "$cmpAwk" "$iefp" "$seqf" \
           "$alertedTags" "$lockFile" /tmp/sp_b.* /tmp/sp_p.* /tmp/sp_t.* /tmp/sp_l.* /tmp/sp_i.* 2>/dev/null
     rmdir "$snapLockDir" 2>/dev/null
 }
-trap 'cleanupLive; cleanup' EXIT INT TERM
+trap 'cleanupLive; cleanup' EXIT
 
 # Tracker-tag decoder shared by the collector (radar "T" flag) and the snapshot enrichment, so
 # the byte rules exist exactly once. Loaded ahead of either program: awk -f "$trackerAwk" -f ...
@@ -1218,18 +1306,41 @@ BEGIN{
   comp["398"]="Google"
   FS="|"; lc=0
 }
+# Rotation experiment (measurement only): when a randomized Bluetooth address has been silent for
+# 45 s, count the new randomized addresses that first appeared from 4 s before to 40 s after its
+# last sighting at a similar signal (+-8 dB) - i.e. how often a "successor" would be unambiguous.
+# One line per vanished address: lastSeen|address|rssi|candidateCount|candidate(if exactly one)
+function rotationCheck(now,  addr,other,candidates,only){
+  for(addr in bleLast){ if(now-bleLast[addr] < 45) continue
+    candidates=0; only=""
+    for(other in bleFirst){ if(other==addr || bleFirst[other]==0) continue
+      if(bleFirst[other] >= bleLast[addr]-4 && bleFirst[other] <= bleLast[addr]+40 &&
+         bleRssi[other]-bleRssi[addr] <= 8 && bleRssi[addr]-bleRssi[other] <= 8){ candidates++; only=other } }
+    print bleLast[addr] "|" addr "|" bleRssi[addr] "|" candidates "|" (candidates==1 ? only : "") >> ROTLOG
+    vanished[addr]=1 }
+  for(addr in vanished){ delete bleFirst[addr]; delete bleLast[addr]; delete bleRssi[addr]; delete vanished[addr] }
+  close(ROTLOG)
+}
 $1=="FLUSH"{
+  if(ROTLOG!="") rotationCheck($2+0)
+  passes++
   if(lc>=1500){ close(OBS); system("tail -n 1000 " OBS " > " OBS ".t 2>/dev/null && mv " OBS ".t " OBS); lc=0 }
   else close(OBS)
   next
 }
 # Input rows:  W | time | mac | signal | freq                                     (from recon.db)
-#              B | last_seen | mac | rssi | company | name | mfr | svcd | svc16     (from blue5.db)
+#              B | last_seen | mac | rssi | company | name | mfr | svcd | svc16 | le_random  (blue5.db)
 # Locals: m = normalized MAC, v = OUI vendor, s = signal, co = BLE company name, nm = device name,
 #         tg = tracker-tag type (empty if not a tag). lc = rows written since last trim; OBS = $obs.
 $1=="W"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); print $2"|"m"|"s"|WIFI|"v"|||"$5 >> OBS; lc++; next }
 $1=="B"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); co=($5 in comp)?comp[$5]:""; nm=$6; gsub(/\|/,"",nm);
   tg=tracker(toupper($7),toupper($8),toupper($9));    # field 9 = tracker type (empty if not a tag) -> radar "T"
+  if(tg!=""){                       # a rotating-address tag still on the address we first saw HOLD seconds ago
+    if(!(m in tagFirst)) tagFirst[m]=$2+0
+    if(HOLD>0 && tg !~ /separated/ && tg ~ /^(AirTag|FindMy-tag|DULT-tag|Google-FMDN)/ && ($2+0)-tagFirst[m] >= HOLD) tg=tg " [persistent]"
+  } else if(ROTLOG!="" && $10=="1"){ # randomized non-tag address: remember first / last sighting for rotationCheck
+    if(!(m in bleLast)) bleFirst[m]=(passes==0 ? 0 : $2+0)   # 0 = already there at launch, never a "successor"
+    bleLast[m]=$2+0; bleRssi[m]=s+0 }
   print $2"|"m"|"s"|BLE|"v"|"co"|"nm"||"tg >> OBS; lc++; next }
 AWKEOF
 
@@ -1318,7 +1429,8 @@ $1=="F"{ fpm[$2]=$3; next }
 $1=="D"{
   key=$2; src=$3; mac=$4; rssi=$5; ven=$6; bleco=$7; blen=$8; first=$9; last=$10
   isble=(src ~ /BLE|BTC/)
-  if(isble){ rnd=(ler[key]==""?0:(ler[key]+0)) } else { rnd=(substr(toupper(mac),2,1) ~ /[2367ABEF]/)?1:0 }
+  # Bluetooth address type unknown (the blue5 read failed) -> assume it rotates, never "stable"
+  if(isble){ rnd=(ler[key]==""?1:(ler[key]+0)) } else { rnd=(substr(toupper(mac),2,1) ~ /[2367ABEF]/)?1:0 }
   model=devtype(mfrm[key],svcm[key],s16[key]); os=osfam(ven,bleco,model)
   fp=(isble?"":fpm[key])
   isap=((!isble && (key in ap))?1:0)
@@ -1342,9 +1454,14 @@ BEGIN{ FS="|"
   # HIST: token<TAB>firstSeen<TAB>lastSeen<TAB>sessions, from prior runs (see $histFile).
   if(HIST!=""){ while((getline L < HIST)>0){ nf=split(L,HH,"\t"); if(nf>=4 && HH[1]!=""){
        histFirst[HH[1]]=HH[2]+0; histSess[HH[1]]=HH[4]+0 } } close(HIST) }
+  # COUNTED: tokens an earlier Compare in THIS session already added to the history; their stored
+  # count already includes this session, so take it back off before "+1 for this session" below.
+  if(COUNTED!=""){ while((getline L < COUNTED)>0){ if((L in histSess) && histSess[L]>0) histSess[L]-- } close(COUNTED) }
 }
-function find(x,  r){ r=x; while(parent[r]!=r && parent[r]!="") r=parent[r];
-                      while(parent[x]!=r && parent[x]!=""){ n=parent[x]; parent[x]=r; x=n } return r }
+# NOTE: "up" must stay a declared local - this used to scribble on the callers' loop counter n,
+# which could turn a for(i<=n) loop in END into an endless one (Compare never finished).
+function find(x,  r,up){ r=x; while(parent[r]!=r && parent[r]!="") r=parent[r];
+                      while(parent[x]!=r && parent[x]!=""){ up=parent[x]; parent[x]=r; x=up } return r }
 function union(a,b,  ra,rb){ if(a==""||b=="")return; if(!(a in parent))parent[a]=a;
                       if(!(b in parent))parent[b]=b; ra=find(a); rb=find(b); if(ra!=rb)parent[rb]=ra }
 function noteKey(x){ if(x==""||x=="?")return ""; if(!(x in parent))parent[x]=x; return x }
@@ -1356,13 +1473,29 @@ function rollupHistory(r,  i,TT,nn){ devSessions[r]=0; devHistFirst[r]=0
   for(i=1;i<=nn;i++){ if(TT[i]=="")continue
     if((TT[i] in histSess) && histSess[TT[i]]>devSessions[r]) devSessions[r]=histSess[TT[i]]
     if((TT[i] in histFirst) && (devHistFirst[r]==0 || histFirst[TT[i]]<devHistFirst[r])) devHistFirst[r]=histFirst[TT[i]] } }
+# Pass 1 (as the records arrive): keep every record, and note Bluetooth names that two DIFFERENT
+# addresses carry AT THE SAME TIME in one snapshot (their first..last sightings overlap by more
+# than 10 s). Such a name belongs to several devices (two identical TVs / speakers), so it must not
+# be used as an identity. A single device that rotated its address does not overlap with itself.
 {
+  record[++recordCount]=$0
+  if($8!="" && $9!="" && $3!=""){
+    nameTok="B:" $8 ":" tolower($9); slot=nameTok SUBSEP ($1+0); seenFrom=$15+0; seenTo=$16+0
+    for(q=1; q<=holders[slot]; q++){
+      if(holderMac[slot SUBSEP q]==$3 || seenFrom<=0 || seenTo<=0 || holderFrom[slot SUBSEP q]<=0) continue
+      lo=(seenFrom>holderFrom[slot SUBSEP q]) ? seenFrom : holderFrom[slot SUBSEP q]
+      hi=(seenTo<holderTo[slot SUBSEP q]) ? seenTo : holderTo[slot SUBSEP q]
+      if(hi-lo > 10) sharedName[nameTok]=1 }
+    q=++holders[slot]; holderMac[slot SUBSEP q]=$3; holderFrom[slot SUBSEP q]=seenFrom; holderTo[slot SUBSEP q]=seenTo }
+}
+# Pass 2 (called from END for each kept record, with $0 restored): build the identity graph.
+function processRecord(){
   snap=$1+0; src=$2; mac=$3; rnd=$4; ven=$5; fp=$6; probes=$7;
   bleco=$8; blen=$9; model=$10; host=$11; os=$12; rssi=$13; isap=$14; first=$15; last=$16;
   radio="WIFI"; if(src ~ /BLE|BTC/) radio="BLE";
   delete T; nt=0;
   if(host!=""  && host!="*")                 T[++nt]="H:" tolower(host);
-  if(bleco!="" && blen!="")                   T[++nt]="B:" bleco ":" tolower(blen);
+  if(bleco!="" && blen!="" && !(("B:" bleco ":" tolower(blen)) in sharedName)) T[++nt]="B:" bleco ":" tolower(blen);
   if(mac!="" && rnd=="0")                      T[++nt]="M:" mac;
   for(i=1;i<=nt;i++){ noteKey(T[i]); if(i>1) union(T[1],T[i]) }
   if(nt>0) anchor=T[1];
@@ -1403,6 +1536,7 @@ function rollupHistory(r,  i,TT,nn){ devSessions[r]=0; devHistFirst[r]=0
   allKeys[key]=1;
 }
 END{
+  for(recordIndex=1; recordIndex<=recordCount; recordIndex++){ $0=record[recordIndex]; processRecord() }
   for(s in ssidCnt){ if(ssidCnt[s]>=2 && ssidCnt[s]<=CMN){
      n=split(ssidAnch[s], AA, SUBSEP); base="";
      for(i=1;i<=n;i++){ if(AA[i]=="")continue; if(base=="")base=AA[i]; else union(base,AA[i]) } } }
@@ -1518,18 +1652,21 @@ fi
 LED BLUE
 LOG green "=== SlipperyPickle v$version ready ==="
 LOG "RED=menu   GREEN=device info"
-[ "$liveWifi" = true ] && LOG yellow "WiFi+BT need PineAP Recon running."
-# One-time recon.db health check. Its index has been seen corrupt ("database disk image is
-# malformed"), which makes WiFi reads fail. Warn once (non-fatal, time-bounded); the per-read
-# guards still catch failures later.
+# Only mention PineAP Recon when it is NOT running (it is what fills both databases).
+pidof pineapd >/dev/null 2>&1 || LOG yellow "PineAP Recon is not running - start it, or the device list stays empty."
+# recon.db health note - ERROR LOG ONLY, never on screen. A damaged index (seen on real units) does
+# not stop Wi-Fi reads, so a launch-time warning was a false alarm. A read that really fails is
+# reported where it happens: the collector says "recon.db unreadable" after 5 failed passes in a
+# row, and a snapshot lists what it could not read. The check waits for a busy database instead
+# of mistaking "locked" for "damaged".
 if [ "$liveWifi" = true ] && [ -f "$reconDb" ]; then
-    # in the background, so a slow check (up to 10 s on a big database) never delays the menu
-    ( rchk=$(timeout 10 sqlite3 "$reconDb" "PRAGMA quick_check;" 2>&1 | head -1)
-      [ "$rchk" = "ok" ] || LOG red "WARNING: recon.db failed its integrity check ($rchk) - WiFi results may be incomplete. Reset recon data in the Pineapple UI." ) &
+    ( rchk=$(timeout 20 sqlite3 -cmd ".timeout 8000" "$reconDb" "PRAGMA quick_check;" 2>&1 | head -1)
+      [ "$rchk" = "ok" ] || echo "note: recon.db quick_check says: $rchk - Wi-Fi reads still work unless a 'recon.db unreadable' warning appears; resetting recon data in the Pineapple UI clears it." >&2 ) &
 fi
 [ "$liveIe" = true ] && [ -n "$ieIface" ] && LOG "IE fingerprint: $ieIface"
 if [ "$activeFp" = true ]; then LOG red "MODE: ACTIVE fingerprinting ON (will connect to nearby devices)"; else LOG green "MODE: passive only (activeFp=false)"; fi
 
+[ "$rotationLog" = true ] && rotLogFile="$sessionDir/rotation.log"
 bgCollector & colPid=$!
 startAutoSnap     # only does anything when autoSnapMins > 0
 [ "$liveIe" = true ] && [ -n "$ieIface" ] && { bgFpcap & fpcapPid=$!; }

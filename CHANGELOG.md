@@ -3,6 +3,101 @@
 All notable changes to this project are documented here. Versions use a date-stamped scheme:
 `vYYYYMMDD`, with `-rcN` for release candidates.
 
+## v20261209-rc7 — 2026-12-09
+
+### Fixed
+- **A stopped payload could leave its collector running.** When the Pineapple hard-kills a payload no
+  clean-up runs, and the background collector carried on indefinitely - feeding the next run's live
+  list and printing its own (old) warnings on the new run's screen. Every background loop now ends
+  itself within seconds once the main process is gone, the sniffer has a watchdog, and each launch
+  first stops anything an earlier run left behind. Verified on the device: hard kill -> nothing
+  left after 4 s; next launch starts cleanly.
+- The clean-up's process match no longer depends on the tail of a command line that `ps` truncates.
+- Tests: 150 on the Pineapple.
+
+### Documentation
+- README has a **Screenshots** section: seven captures from the device (addresses blacked out).
+
+## v20261209-rc6 — 2026-12-09
+
+### Changed (text now fits the Pager's screen - found from real screen captures)
+- Radar header is one line again: build tag + counts, e.g. `rc6 21 dev 2.4:33% 5:14% 6:0% BT:52% +47 known`
+  (was wrapping once "known hidden" was added; the full version stays in the launch banner).
+- Pop-up texts shortened so none is cut off with "...": `Devices`, `Find (passive)`,
+  `Probe (ACTIVE)`, `Active mode: ON` / `OFF`, `Yes - go ACTIVE`; device-list rows fit 23 characters.
+- Tests check these widths (149 on the Pineapple).
+
+## v20261209-rc5 — 2026-12-09
+
+### Fixed
+- **"Database unreadable" warnings during normal use.** PineAP's recon service locks its Wi-Fi
+  database for several seconds at a time while writing (measured: 3 of 30 reads refused, in a row,
+  with nothing else running). Reads now fall back to a lock-free read of the last committed data
+  when the database is busy, so the live list, snapshots and device details keep working through
+  those bursts and no longer delay the service. A warning appears only if a database stays
+  unreadable for a full minute.
+- Startup no longer says "PineAP Recon needed" when it is already running.
+- Tests: 147 checks on the Pineapple (4 need `sqlite3` + `timeout` and are skipped on a desktop).
+
+## v20261209-rc4 — 2026-12-09
+
+### Fixed
+- **No more "recon.db failed its integrity check" warning at launch when nothing is failing.** A
+  damaged index in the Pineapple's Wi-Fi database does not stop reads, so the red warning was a false
+  alarm. The note now goes to `error.log` only; the screen warns only when a read actually fails
+  (collector: "recon.db unreadable"; snapshot: what it could not read). The check also waits for a
+  busy database instead of reporting "locked" as damage.
+- Added `tools/screenshot.sh` (captures the device screen as a PNG for documentation).
+
+## v20261209-rc3 — 2026-12-09
+
+Fixes from a full read-through of the source.
+
+### Fixed
+- **Compare could hang forever.** A union-find helper overwrote its callers' loop counter; with one
+  phone seen under several rotated MACs probing overlapping rare networks, a loop in the correlator
+  never ended. Reproduced, fixed, and covered by six regression inputs.
+- **"Sessions seen" counted Compare presses.** Running Compare twice in one session showed `x2` for
+  everything. A session is now counted once (`history_counted.txt` in the session folder).
+- **Learn known here whitelisted tracker tags in view.** Tags are now skipped and the result screen
+  says how many; hide a tag deliberately with *Mark as known* in its details.
+- **Devices sharing a Bluetooth name were merged** (and marking one as known hid them all). A name is
+  now ignored as an identity when two addresses carry it at the same time.
+- **A Bluetooth device whose address type could not be read was recorded as a fixed, stable identity.**
+  It is now treated as rotating.
+- **A terminate/interrupt signal cleaned up but did not exit**, leaving a half-dead copy. It exits now.
+- **Exit killed every `tcpdump` on the device.** Only this payload's own sniffer is stopped.
+- Tests: 142 checks.
+
+## v20261209-rc2 — 2026-12-09
+
+Changes drawn from a review of 2025-26 literature (CrossLink CCS 2026, the IETF DULT working-group
+drafts, RFC 9724); see `docs/PAPERS.md`.
+
+### Fixed
+- **Known devices no longer reappear after 14 days while still present.** A learned raw MAC is now
+  re-dated whenever it is seen again, so only addresses that have gone away expire.
+
+### Added
+- **`[persistent]` tags.** A rotating-address tag that keeps one address for `tagHoldMins` (20) is
+  flagged and alerted like a separated tag, catching tags in their first 30 minutes away from the
+  owner and tags that misreport their status.
+- **Rotation experiment** (`rotationLog`): logs vanished randomized Bluetooth addresses with their
+  possible successors; Compare prints the totals. Measurement only.
+
+### Documentation
+- DULT citation moved to the working-group draft (decoder re-checked: unchanged). Added CrossLink,
+  RFC 9724, MobRFFI and the association-attack formalisation; snapshot-spacing guidance in USAGE.
+- Tests: 120 checks.
+
+## v20261209-rc1 — 2026-12-09
+
+### Fixed
+- **Device details no longer contradict themselves for Bluetooth devices.** The "(global)" /
+  "(randomized)" line under the MAC used the Wi-Fi rule for every device, so a Bluetooth device could
+  show "global (real)" above "BT-addr: random". That line is now shown for Wi-Fi devices only;
+  Bluetooth devices rely on the `BT-addr` line, which comes from the Bluetooth daemon.
+
 ## v20261208-rc2 — 2026-12-08
 
 ### Changed (clean-up — about 165 fewer lines, 1,701 → 1,536)

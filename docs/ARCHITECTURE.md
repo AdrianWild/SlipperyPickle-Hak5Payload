@@ -129,7 +129,7 @@ clustering pass. Two records are unioned when they share a **strong identity tok
 | hostname | DHCP | strongest (only for devices on your AP) |
 | probed-SSID set | PNL rare-SSID union (probe requests only; AP beacons are excluded) | strong when rare, survives Wi-Fi MAC rotation |
 | IE fingerprint | Stage 2, rare-fingerprint union | links only when shared by 2..`fpCommon` identities; a fingerprint shared by more is a common phone model, not one device |
-| BLE company + advertised name | `blue5.db` | strong (requires a real name, not a generic model, to avoid merging distinct nameless devices) |
+| BLE company + advertised name | `blue5.db` | strong, unless two different addresses carry the same name **at the same time** in a snapshot (first/last sightings overlap by more than 10 s) - then the name belongs to several devices and is ignored. A device that merely rotated its address does not overlap with itself, so it stays linked. |
 | stable MAC | Wi-Fi global bit / BT `le_random=0` | medium |
 
 Vendor and OS family are used only to **label** a cluster and to **gate** cross-radio pairing — never
