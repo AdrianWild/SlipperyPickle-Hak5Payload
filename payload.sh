@@ -1,7 +1,7 @@
 #!/bin/bash
 # Title: SlipperyPickle
 # Author: SlipperyPickle contributors
-# Version: 20261209-rc7
+# Version: 20261211-rc9
 # Category: reconnaissance/fingerprinting
 # Platform: WiFi Pineapple
 #
@@ -35,7 +35,7 @@
 # ============================================================
 # CONFIG
 # ============================================================
-version="20261209-rc7"               # shown on the radar's top line so you can see which build is live
+version="20261211-rc9"               # shown on the radar's top line so you can see which build is live
 baseDir="/root/loot/slipperypickle"
 # --- Live radar (read recon.db + blue5.db) ---
 liveWifi=true              # include WiFi devices from recon.db (needs PineAP Recon running)
@@ -202,6 +202,7 @@ lockFile="/tmp/slipperypickle.lock"                 # single-instance guard (hol
 weOwnLock=""                                        # set to 1 once we acquire the lock; gates cleanup
 ieIface=""                                         # chosen at startup: the monitor iface that is UP
 colPid=""; renPid=""; fpcapPid=""
+ownMacs=""                                          # this Pager's own addresses (set at launch, never listed)
 # The Pineapple can stop a payload with a hard kill, which runs no clean-up. Each background loop
 # therefore checks that the main process ($mainPid) is still alive and ends itself if not -
 # otherwise an old collector keeps running, feeding the next run's list and printing on its screen.
@@ -217,7 +218,7 @@ parentGone() { ! kill -0 "$mainPid" 2>/dev/null; }
 # to it and it appends decoded rows to $obs. See $collectorAwk (written at startup).
 bgCollector() {
     local now cut w b wfail=0 bfail=0
-    coproc awkCo { awk -v OUIFILE="$ouiFile" -v OBS="$obs" -v HOLD="$(( ${tagHoldMins:-0} * 60 ))" -v ROTLOG="$rotLogFile" -f "$trackerAwk" -f "$collectorAwk"; }
+    coproc awkCo { awk -v OUIFILE="$ouiFile" -v OBS="$obs" -v HOLD="$(( ${tagHoldMins:-0} * 60 ))" -v ROTLOG="$rotLogFile" -v OWN="$ownMacs" -f "$trackerAwk" -f "$collectorAwk"; }
     while :; do
         parentGone && exit 0
         now=$(date +%s); cut=$((now - stale)); w=""; b=""
@@ -471,6 +472,10 @@ snapshotAndClear() {   # [auto]  - "auto" = called by the timer: no spinner, no 
     [ "$mode" = auto ] || spinStart "Taking snapshot #$snapCount..."
     buildRecords "$out"
     spinStop
+    # A manual snapshot restarts the auto-snapshot timer, so an automatic one does not follow a few
+    # seconds later (near-duplicate snapshots inflate every "seen in N snapshots" count). Done while
+    # we still hold the lock, so the timer loop is never stopped halfway through its own snapshot.
+    [ "$mode" = auto ] || startAutoSnap
     deviceCount=$(wc -l < "$out" | tr -d ' ')
     [ "$mode" = auto ] || pruneKnown      # refresh known raw MACs still in view (before the list clears)
     : > "$obs"
@@ -572,7 +577,7 @@ learnKnown() {
     snapUnlock
     spinStop
     deviceCount=$(wc -l < "$tmp")
-    # Tracker tags are never bulk-learned: a tag planted on you would be whitelisted along with your
+    # Tracker tags are never bulk-learned: an unknown tag in view would be whitelisted along with your
     # own devices. (Hide one deliberately from its details -> "Mark as known".) A Bluetooth name
     # carried by more than one device in view is not written either - it would hide them all.
     tagsSkipped=$(awk -F'|' '$9 ~ /AirTag|FindMy-tag|SmartTag|Tile|Chipolo|Pebblebee|Google-FMDN|DULT-tag/' "$tmp" | wc -l | tr -d ' ')
@@ -641,7 +646,11 @@ doCompare() {
         -v KNOWN="$knownFile" -v HIST="$histFile" -v COUNTED="$sessionDir/history_counted.txt" -v NOW="$(date +%s)" \
         -f "$cmpAwk" "$master" > "${master}.out"
 
-    local flagged xcount tcount tsep kcount TAB; TAB=$(printf '\t')
+    local flagged xcount tcount tsep kcount tagPeak tagWords TAB; TAB=$(printf '\t')
+    # Tags change address (about every 15 min near their owner), so one tag can recur as several
+    # addresses over a session. The most tags present in any single snapshot is the honest lower
+    # bound on how many physical tags there are - report both numbers, never addresses as "tags".
+    tagPeak=$(for f in "$sessionDir"/snap_*.raw; do awk -F'|' '$9 ~ /AirTag|FindMy-tag|SmartTag|Tile|Chipolo|Pebblebee|Google-FMDN|DULT-tag/' "$f" | wc -l; done | sort -n | tail -1 | tr -d ' ')
     read -r flagged xcount tcount tsep kcount < <(awk '$1=="FLAGGED"{f=$2} $1=="CROSS"{x=$2} $1=="TRACKERS"{t=$2; s=$3} $1=="KNOWN"{k=$2} END{print f+0, x+0, t+0, s+0, k+0}' "${master}.out")
     {
         echo "=== SlipperyPickle identity correlation ==="
@@ -658,6 +667,8 @@ doCompare() {
         echo
         echo "-- Tracker tags seen in >= $matchThreshold snapshots (AirTag/SmartTag/Tile/...) --"
         if [ "${tcount:-0}" -gt 0 ]; then
+            echo "$tcount tag addresses recurred. Tags change address (~every 15 min near their owner),"
+            echo "so one tag shows up as several addresses: at most ${tagPeak:-?} tag(s) were in view at once."
             printf '%-7s %-28s %s\n' "SEEN" "TAG" "MAC"
             echo "---------------------------------------------------------------------"
             grep '^t' "${master}.out" | cut -f2- | while IFS="$TAB" read -r sn tg mc; do
@@ -733,12 +744,13 @@ doCompare() {
     rm -f "$master" "${master}.out" "${master}.tok"
 
     spinStop
+    tagWords="at most ${tagPeak:-?} tag(s) in view at once"
     if [ "${tsep:-0}" -gt 0 ]; then
         LED RED; vibrate 3
-        ALERT "SlipperyPickle: $tsep tracker tag(s) away from owner, recurring" "$(head -n 30 "$report")"
+        ALERT "SlipperyPickle: $tsep separated-tag address(es) recurring ($tagWords)" "$(head -n 30 "$report")"
     elif [ "${tcount:-0}" -gt 0 ]; then
         LED RED; vibrate 2
-        ALERT "SlipperyPickle: $tcount tracker tag(s) recurring" "$(head -n 30 "$report")"
+        ALERT "SlipperyPickle: $tcount tag address(es) recurring ($tagWords)" "$(head -n 30 "$report")"
     elif [ -n "$flagged" ] && [ "$flagged" -gt 0 ]; then
         LED RED; vibrate 2
         ALERT "SlipperyPickle: $flagged recurring device(s)${xcount:+  (+$xcount x-radio cand.)}" "$(head -n 30 "$report")"
@@ -918,9 +930,9 @@ Services(GATT-fp): ${svc:-?}
 # STAGE 3 (ACTIVE / INTRUSIVE, opt-in) - RING / PAGE a tracker tag
 # ============================================================
 # A location tag that is SEPARATED from its owner advertises connectable and exposes a
-# non-owner GATT "play sound" path (the Apple/Google DULT standard; the AirGuard anti-stalking
+# non-owner GATT "play sound" path (the Apple/Google DULT standard; the AirGuard research
 # app connects and triggers it the same way). We connect and write the sound trigger so a
-# planted/following tag chirps and you can physically find it. This is ACTIVE and intrusive -
+# separated tag chirps and you can physically find it. This is ACTIVE and intrusive -
 # it opens a connection, transmits, may surface a hint on the tag, and contends with blue5 for
 # the radio - so it is gated on the master activeFp switch, exactly like the GATT probe.
 # Only tags in the SEPARATED state are connectable to a non-owner, so only those can be rung.
@@ -1247,7 +1259,7 @@ function sdata(svcd,u,  p,n,len,uu){ p=1; n=length(svcd)
 function has16(svc16,u){ return index("," svc16 ",", "," u ",")>0 }
 # Location-tracker tags. Byte rules follow the AirGuard app (Heinrich et al., arXiv 2202.11813;
 # github.com/seemoo-lab/AirGuard) and the Apple/Google DULT draft (service data 0xFCB2).
-# "[separated]" = the tag reports it is away from its owner - the state a planted tag is in.
+# "[separated]" = the tag reports it is away from its owner (it keeps one address for about a day).
 function tracker(mfr,svcd,svc16,  ln,st,dt,sep,d,b0){
   if(substr(mfr,1,6)=="4C0012" && length(mfr)>=10){        # Apple Find My (offline finding)
     ln=substr(mfr,7,2); st=hb(substr(mfr,9,2)); if(st<0) return ""
@@ -1304,6 +1316,9 @@ BEGIN{
   comp["3014"]="TCL"; comp["36"]="Alcatel"; comp["4298"]="Fairphone"; comp["3649"]="Asus"; comp["60"]="BlackBerry"
   comp["481"]="Jolla"; comp["86"]="SonyEricsson"; comp["162"]="Vertu"; comp["982"]="Yota"; comp["384"]="Gigaset"
   comp["398"]="Google"
+  # This Pager's own Wi-Fi / Bluetooth addresses: it hears itself (its link to your network shows up
+  # as the strongest Wi-Fi "device"), so they are dropped here, before the radar, snapshots or Compare.
+  ownCount=split(toupper(OWN), ownList, ","); for(i=1;i<=ownCount;i++) if(ownList[i]!="") own[ownList[i]]=1
   FS="|"; lc=0
 }
 # Rotation experiment (measurement only): when a randomized Bluetooth address has been silent for
@@ -1332,8 +1347,8 @@ $1=="FLUSH"{
 #              B | last_seen | mac | rssi | company | name | mfr | svcd | svc16 | le_random  (blue5.db)
 # Locals: m = normalized MAC, v = OUI vendor, s = signal, co = BLE company name, nm = device name,
 #         tg = tracker-tag type (empty if not a tag). lc = rows written since last trim; OBS = $obs.
-$1=="W"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); print $2"|"m"|"s"|WIFI|"v"|||"$5 >> OBS; lc++; next }
-$1=="B"{ m=normmac($3); if(m==""){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); co=($5 in comp)?comp[$5]:""; nm=$6; gsub(/\|/,"",nm);
+$1=="W"{ m=normmac($3); if(m=="" || (m in own)){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); print $2"|"m"|"s"|WIFI|"v"|||"$5 >> OBS; lc++; next }
+$1=="B"{ m=normmac($3); if(m=="" || (m in own)){next} v=oui[substr(m,1,8)]; s=($4==""?"-99":$4); co=($5 in comp)?comp[$5]:""; nm=$6; gsub(/\|/,"",nm);
   tg=tracker(toupper($7),toupper($8),toupper($9));    # field 9 = tracker type (empty if not a tag) -> radar "T"
   if(tg!=""){                       # a rotating-address tag still on the address we first saw HOLD seconds ago
     if(!(m in tagFirst)) tagFirst[m]=$2+0
@@ -1656,17 +1671,20 @@ LOG "RED=menu   GREEN=device info"
 pidof pineapd >/dev/null 2>&1 || LOG yellow "PineAP Recon is not running - start it, or the device list stays empty."
 # recon.db health note - ERROR LOG ONLY, never on screen. A damaged index (seen on real units) does
 # not stop Wi-Fi reads, so a launch-time warning was a false alarm. A read that really fails is
-# reported where it happens: the collector says "recon.db unreadable" after 5 failed passes in a
-# row, and a snapshot lists what it could not read. The check waits for a busy database instead
+# reported where it happens: the collector warns only when a database stays unreadable for about a
+# minute (30 passes in a row), and a snapshot lists what it could not read. The check waits for a busy database instead
 # of mistaking "locked" for "damaged".
 if [ "$liveWifi" = true ] && [ -f "$reconDb" ]; then
     ( rchk=$(timeout 20 sqlite3 -cmd ".timeout 8000" "$reconDb" "PRAGMA quick_check;" 2>&1 | head -1)
-      [ "$rchk" = "ok" ] || echo "note: recon.db quick_check says: $rchk - Wi-Fi reads still work unless a 'recon.db unreadable' warning appears; resetting recon data in the Pineapple UI clears it." >&2 ) &
+      [ "$rchk" = "ok" ] || echo "note: recon.db quick_check says: $rchk - Wi-Fi reads still work unless a 'Wi-Fi database unreadable' warning appears; resetting recon data in the Pineapple UI clears it." >&2 ) &
 fi
 [ "$liveIe" = true ] && [ -n "$ieIface" ] && LOG "IE fingerprint: $ieIface"
 if [ "$activeFp" = true ]; then LOG red "MODE: ACTIVE fingerprinting ON (will connect to nearby devices)"; else LOG green "MODE: passive only (activeFp=false)"; fi
 
 [ "$rotationLog" = true ] && rotLogFile="$sessionDir/rotation.log"
+# Our own interface + Bluetooth adapter addresses, comma-joined, for the collector to skip.
+ownMacs=$( { cat /sys/class/net/*/address 2>/dev/null; hciconfig 2>/dev/null | awk '/BD Address/{print $3}'; } \
+           | tr 'a-f' 'A-F' | grep -E '^([0-9A-F]{2}:){5}[0-9A-F]{2}$' | grep -v '^00:00:00:00:00:00$' | sort -u | tr '\n' ',')
 bgCollector & colPid=$!
 startAutoSnap     # only does anything when autoSnapMins > 0
 [ "$liveIe" = true ] && [ -n "$ieIface" ] && { bgFpcap & fpcapPid=$!; }

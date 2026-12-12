@@ -30,7 +30,8 @@ SlipperyPickle launches **passive-only** (`activeFp=false`). The banner on start
 - `MODE: passive only` — reads databases and sniffs passively; does not transmit to any device.
 - `MODE: ACTIVE fingerprinting ON` — only when you have set `activeFp=true` in the config.
 
-To enable active mode, edit the config block at the top of `payload.sh` and set `activeFp=true`.
+To enable active mode for one session, use the menu's **Active mode** item (it asks to confirm). To
+start in active mode every time, set `activeFp=true` in the config block at the top of `payload.sh`.
 
 ## The menu
 
@@ -45,7 +46,7 @@ The menu is a single scrollable list titled **Main Menu**. If the list is taller
 | Learn known here | Add every device currently around you to the known/authorised list, so they are hidden from the live radar, device picker, tag actions and Compare. No MAC typing. Devices with a randomized MAC and no name stay hidden until they rotate to a new MAC. |
 | Clear saved data | Wipe the cross-session history or the known-devices list (pick which). |
 | Stop & exit | Clean up and quit. |
-| Auto snapshot: OFF / N min | Take a snapshot automatically every 5, 15 or 30 minutes while the payload runs (labelled `auto` in the report). |
+| Auto snapshot: OFF / N min | Take a snapshot automatically every 5, 15 or 30 minutes while the payload runs (labelled `auto` in the report). A manual snapshot restarts the timer, so the two never land seconds apart. |
 | Active mode: OFF / ON | Toggle active (Stage 3) fingerprinting for this session. The label shows the current state; enabling it asks for confirmation. |
 
 In the live radar: the back control returns to the menu; the select control opens the **device
@@ -57,6 +58,9 @@ tag tools (Find / Ring / Read info); and, with active mode on, a **`B`** device 
 
 The first time a tracker tag that reports it is **separated from its owner** appears, the radar
 prints a red line and vibrates (once per tag per session; `tagAlert=false` turns this off).
+
+The Pineapple's own addresses (its Wi-Fi interfaces, including its link to your network, and its
+Bluetooth adapter) are read at launch and never listed, so the unit does not show up as a device.
 
 ## A typical run
 
@@ -81,7 +85,10 @@ stored data, use **Clear saved data**.
   least `matchThreshold` snapshots. `[separated]` means the tag reports it is away from its owner; a
   separated tag that recurs across snapshots taken at different places is what tracker-detection apps
   such as AirGuard alert on. Open its device detail to watch its live signal and locate it. Tags near
-  their owner (for example, other people's keys nearby) are normal.
+  their owner (for example, other people's keys nearby) are normal. A tag changes address about every
+  15 minutes near its owner, so one tag can appear as several addresses over a session: the report
+  and the alert give the number of recurring **tag addresses** and the most **tags in view at once**
+  (the better estimate of how many physical tags there were).
 - **Recurring identities** — the main result. Each line is a device that appeared in at least
   `matchThreshold` of your snapshots, with its best identity label (hostname, BLE name, device type,
   vendor, or a probed-SSID), its OS family, radio, and a representative MAC. A device that recurs
@@ -107,23 +114,23 @@ Select a device in the radar to see its identifiers:
 In the radar, press the select control, pick a tracker tag (a **`T`** row) and close its details;
 its action menu includes these tag tools:
 
-- **Find (proximity)** — *passive, always available.* Shows a live getting-warmer/colder RSSI meter
+- **Find (passive)** — *always available.* Shows a live getting-warmer/colder RSSI meter
   for that one tag, read from the passive feed (no connection). Walk around: `<<< WARMER` means you
   are getting closer, `>>> colder` farther. This works **even on a tag whose speaker was disabled**,
   where ringing it would do nothing. Press the back control to stop.
-- **Ring** — *active (needs `activeFp=true`).* For a tag **separated from its owner**, connects and
+- **Ring (ACTIVE)** — *needs active mode.* For a tag **separated from its owner**, connects and
   triggers its non-owner "play sound" so it chirps. Only separated tags are connectable to a
   non-owner, so a tag near its owner (or out of range) will not ring. AirTags are supported; **DULT,
   third-party Find My and Pebblebee are attempted but experimental/untested**; Tile, Chipolo and
   Samsung SmartTag cannot be rung (no non-owner sound service).
-- **Read info** — *active (needs `activeFp=true`).* Reads the tag's GATT device info (manufacturer /
+- **Read info (ACTIVE)** — *needs active mode.* Reads the tag's GATT device info (manufacturer /
   model / firmware) and, experimentally, DULT non-owner accessory info (model / category / battery).
   The **serial number is not obtainable** as a non-owner — DULT requires a physical ~10-second button
   hold on the tag and returns only an encrypted identifier.
 
 ## Stage 3 (active) — the GATT probe
 
-With `activeFp=true`, the action menu after a Bluetooth device's details (a **`B`** row) gains
+With active mode on, the action menu after a Bluetooth device's details (a **`B`** row) gains
 **Probe (ACTIVE)**. Probe connects to that device and reads its GATT device information
 and service UUIDs. With active mode off the item is not shown.
 
@@ -186,6 +193,11 @@ MAC addresses, hostnames and network names.
 `bash tests/run_tests.sh` checks the embedded awk programs and the list / known-device / compare
 logic against fixed inputs. It needs only bash and awk, touches no radio, and runs on the Pineapple
 (`bash run_tests.sh /path/to/payload.sh`) or on a desktop.
+
+Each release candidate is also run on a Pager against live recon data. The rc8 soak test drove every
+menu option for an hour: no database read failed (about 6% met PineAP's lock and were served by the
+lock-free fallback), no warning appeared on screen, memory stayed flat and Stop & exit left nothing
+running.
 
 ## Cleanup
 

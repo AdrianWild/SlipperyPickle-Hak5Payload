@@ -3,6 +3,41 @@
 All notable changes to this project are documented here. Versions use a date-stamped scheme:
 `vYYYYMMDD`, with `-rcN` for release candidates.
 
+## v20261211-rc9 — 2026-12-11
+
+Documentation release after the rc8 soak test and on-screen check (15 minutes of the radar recorded
+from the Pager's display: no warnings or pop-ups). No change to how the payload behaves.
+
+### Documentation
+- README, USAGE and ARCHITECTURE describe the rc7/rc8 behaviour: the Pineapple ignores its own
+  addresses, Compare counts tag addresses and the most tags in view at once, a manual snapshot
+  restarts the auto-snapshot timer, background loops end themselves after a hard kill, and how
+  database locks are ridden out without false warnings.
+- Tag actions use their on-screen names (Find (passive), Ring (ACTIVE), Read info (ACTIVE)); the
+  active-mode toggle in the menu is documented; ARCHITECTURE names the real action-menu function.
+- Neutral wording throughout docs, changelog and code comments ("separated tag" instead of older
+  phrasing). Cited paper titles are unchanged.
+- The Compare screenshot caption notes it was captured on an earlier build.
+
+## v20261210-rc8 — 2026-12-10
+
+Findings from a one-hour soak test on the Pager (live PineAP databases, every menu option driven
+by script): no failed database reads (6% of Wi-Fi reads met a lock and were served by the fallback;
+longest streak ~20 s, below the one-minute warning), no on-screen warnings, flat memory, clean exit.
+It surfaced three behaviours, fixed here:
+
+### Fixed
+- **Compare no longer calls tag addresses "tags".** A tag changes address about every 15 minutes, so
+  over an hour 3-4 nearby SmartTags recurred as 11 addresses and the alert said "11 tracker tag(s)".
+  It now says "11 tag address(es) recurring (at most 4 tag(s) in view at once)", and the report
+  explains the difference.
+- **The Pager no longer lists itself.** Its own Wi-Fi interfaces (including its link to your network,
+  the strongest "device" on the radar) and its Bluetooth adapter are read at launch and dropped by
+  the collector - never shown, snapshotted or compared.
+- **A manual snapshot restarts the auto-snapshot timer**, so an automatic snapshot no longer follows
+  seconds later (near-duplicate snapshots inflated every "seen in N snapshots" count).
+- Tests: 150 on the Mac.
+
 ## v20261209-rc7 — 2026-12-09
 
 ### Fixed
@@ -248,7 +283,7 @@ act on it. Three actions:
   stays responsive.
 - **Ring / page a tracker tag** (active, opt-in) — a new **Ring a tag (ACTIVE!)** menu item
   (visible only when `activeFp=true`) lists the tags currently in view and, for an AirTag,
-  connects and triggers its non-owner "play sound" characteristic so a planted/following tag
+  connects and triggers its non-owner "play sound" characteristic so a separated tag
   chirps and you can physically find it. Sound-write sequence follows the AirGuard app
   (service `7DFC9000-…`, characteristic `7DFC9001-…`, write byte `0xAF`). Only tags **separated
   from their owner** are connectable to a non-owner, so only those can be rung. Third-party

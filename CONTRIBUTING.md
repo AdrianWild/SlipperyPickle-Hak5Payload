@@ -25,6 +25,9 @@ Thanks for your interest in improving SlipperyPickle.
 
 ## Testing
 
+- Run `bash tests/run_tests.sh` (bash + awk only, no radio). It checks the embedded awk programs and
+  the list / known-device / compare logic, and also runs on the Pineapple:
+  `bash run_tests.sh /path/to/payload.sh`.
 - Syntax-check with `bash -n payload.sh` (needs bash 4+; the WiFi Pineapple has bash 5.2).
 - Functional testing is best done on-device against live recon data, since the behavior depends on
   the Pineapple's databases and radios. Stub the framework helper functions

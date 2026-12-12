@@ -12,7 +12,8 @@ collect and passively sniffs the air. It does not transmit to or connect to any 
 device unless you explicitly enable active mode (see [Passive vs. active](#passive-vs-active)).
 It takes up to 10 seconds to start populating identifiers.
 
-> **Version:** `v20261209-rc7` (release candidate)
+> **Version:** `v20261211-rc9` (release candidate) — soak-tested for an hour on a WiFi Pineapple Pager
+> against live recon data (see the [CHANGELOG](CHANGELOG.md)).
 
 ---
 
@@ -55,17 +56,17 @@ as groundwork for AntiHunter.
   Pebblebee, Google Find My Device tags and any tag using the Apple/Google tracker standard. They
   are flagged live on the radar with a **`T`** (instead of `B`) and labelled with the tag type, and
   Compare lists the ones that recur across snapshots (tags away from their owner first). Rules follow
-  the AirGuard research app.
+  the AirGuard research app. A tag changes address about every 15 minutes near its owner, so Compare
+  counts recurring tag *addresses* and also says how many tags were in view at once.
 - **Tracker alert** — the radar vibrates and prints a red line the first time a tag that reports
   "separated from its owner" appears.
 - **Tag tools** — open a tracker tag's details in the radar (a `T` row) and act on it:
-  - **Find (proximity)** — *passive.* A getting-warmer/colder RSSI meter to physically walk a tag
+  - **Find (passive)** — a getting-warmer/colder RSSI meter to physically walk a tag
     down; works even on a tag whose speaker has been disabled, where ringing can't help.
-  - **Ring** *(active, opt-in)* — for a tag **separated from its owner** (the state a planted tag is
-    in), connect and trigger its non-owner "play sound" so it chirps — the anti-stalking action the
-    AirGuard app performs. AirTags are supported; DULT / third-party Find My / Pebblebee are attempted
+  - **Ring (ACTIVE)** *(opt-in)* — for a tag **separated from its owner**, connect and trigger its
+    non-owner "play sound" so it chirps, as the AirGuard app does. AirTags are supported; DULT / third-party Find My / Pebblebee are attempted
     experimentally. (Tile, Chipolo and SmartTag expose no non-owner sound and can't be rung.)
-  - **Read info** *(active, opt-in)* — reads the tag's GATT device info (and, experimentally, DULT
+  - **Read info (ACTIVE)** *(opt-in)* — reads the tag's GATT device info (and, experimentally, DULT
     accessory info). The **serial number is not obtainable** as a non-owner — DULT gates it behind a
     physical button hold and returns only an encrypted identifier.
   The active actions are intrusive and stay behind the `activeFp` switch.
@@ -79,6 +80,8 @@ as groundwork for AntiHunter.
   were taken; Compare writes a CSV next to its text report.
 - **Device detail** — per-device identifiers for manual analysis, including the 802.11 sequence
   number for confirming a MAC rotation by eye.
+- **Ignores itself** — the Pineapple's own Wi-Fi and Bluetooth addresses are read at launch (so it
+  works on any unit) and never listed, snapshotted or compared.
 
 Every correlation signal is drawn from published academic research — see
 [Research implemented](#research-implemented) below.
@@ -94,7 +97,7 @@ Captured from a WiFi Pineapple Pager with `tools/screenshot.sh`. Device addresse
 | ![Main menu](docs/img/menu.png)<br>**Main menu** | ![Live radar](docs/img/radar.png)<br>**Live radar** - signal bars, `W` / `B` / `T` flags, and a live alert for a tracker tag away from its owner |
 | ![Device list](docs/img/device-list.png)<br>**Device list** (GREEN from the radar) | ![Device details](docs/img/device-details.png)<br>**Device details** - here a Samsung SmartTag |
 | ![Device actions](docs/img/device-actions.png)<br>**Per-device actions** for a tracker tag | ![Snapshot label](docs/img/snapshot-label.png)<br>**Labelling a snapshot** |
-| ![Compare report](docs/img/compare-report.png)<br>**Compare report** - two tracker tags recurring across snapshots | |
+| ![Compare report](docs/img/compare-report.png)<br>**Compare report** - the summary pop-up after comparing snapshots (captured on an earlier build; the tag line now counts tag addresses) | |
 
 ---
 
@@ -217,8 +220,8 @@ See **[docs/USAGE.md](docs/USAGE.md)** for a step-by-step guide and how to read 
 ## Quick usage
 
 1. Launch the payload. It comes up **passive-only** and starts the live radar feed.
-2. Walk/drive your route. Press the snapshot control at a few separated points (different places
-   or times).
+2. Take a snapshot at a few separated points (different places or times), or turn on
+   **Auto snapshot** in the menu.
 3. Run **Compare**. Devices seen in ≥ N snapshots are flagged as recurring identities — the
    high-confidence recurring-identity result. Cross-radio pairings are shown separately as
    low-confidence leads.
@@ -246,7 +249,7 @@ touch:
 | `tagHoldMins` | `20` | A rotating-address tag that keeps one address this long is flagged `[persistent]` and alerted like a separated tag (`0` = off). |
 | `rotationLog` | `true` | Log vanished randomized Bluetooth addresses and their possible successors (measurement only; totals appear in the Compare report). |
 | `tagAlert` | `true` | Vibrate + red radar line when a separated tracker tag first appears. |
-| `autoSnapMins` | `0` | Snapshot every N minutes (`0` = off; also set from the menu). |
+| `autoSnapMins` | `0` | Snapshot every N minutes (`0` = off; also set from the menu). A manual snapshot restarts the timer. |
 | `snapLabels` | `Home Work Car …` | Labels offered after a manual snapshot (empty = never ask). |
 | `hideKnownLive` | `true` | Also hide learned known devices from the live radar, device picker and tag actions (Compare always hides them). `false` shows everything live. |
 

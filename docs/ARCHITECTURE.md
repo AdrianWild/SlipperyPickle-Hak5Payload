@@ -40,7 +40,14 @@ goal — they have to survive on constrained ESP32 firmware, not just on the WiF
 | `history.txt` (loot) | written each Compare | per-token first/last-seen + session count, for cross-session memory (auto-expired after `histDays`) |
 
 A single long-lived `awk` co-process loads the OUI vendor table into memory once and decodes both
-database feeds on every pass, so the hot path never re-greps a 40k-line file per device.
+database feeds on every pass, so the hot path never re-greps a 40k-line file per device. It also
+drops the Pineapple's own addresses (read at launch from its network interfaces and Bluetooth
+adapter), so the unit never appears as a device.
+
+**Database locks.** PineAP's daemons hold their databases locked in short bursts. Each read waits up
+to 1.5 s for the lock, then falls back to a lock-free read of the last committed data
+(`immutable=1`), which neither waits for nor delays the daemon. A warning appears only if a database
+stays unreadable for about a minute.
 
 **Radios & bands.** Wi-Fi (IEEE 802.11) devices are classified as **2.4 / 5 / 6 GHz** from the
 frequency recon reports; **Bluetooth** — BLE advertising on 2.4 GHz (channels 37/38/39), plus BT
@@ -97,21 +104,21 @@ why it stays off behind the `activeFp` switch.
 
 ## Tag tools (tracker interaction)
 
-Opening a tracker tag's details from the radar (a `T` row) leads into a per-tag menu
-(`tagActions`) with three actions. Only the last two are active (behind `activeFp`); the first is
-passive:
+Opening a tracker tag's details from the radar (a `T` row) leads into its action menu
+(`deviceActions`) with three tag actions besides "Mark as known". Only the last two are active
+(behind `activeFp`); the first is passive:
 
-- **Find (proximity)** — passive. Reads the selected tag's latest RSSI from the collector's `$obs`
+- **Find (passive)** — Reads the selected tag's latest RSSI from the collector's `$obs`
   feed (no connection) and renders a getting-warmer/colder meter so the tag can be walked down —
   including a tag whose speaker was physically disabled, where ringing does nothing.
-- **Ring** — active. For a tag **separated from its owner**, connects and writes the non-owner
-  "play sound" command so the tag chirps (the anti-stalking action AirGuard performs). AirTag:
+- **Ring (ACTIVE)** — For a tag **separated from its owner**, connects and writes the non-owner
+  "play sound" command so the tag chirps, as the AirGuard app does. AirTag:
   service `7DFC9000-…`, characteristic `7DFC9001-…`, write `0xAF` (no handshake). DULT / third-party
   Find My / Pebblebee use their non-owner characteristic via an indication handshake driven through
   `gatttool -I` — **experimental and untested** against those families. Tile / Chipolo / SmartTag
   expose no non-owner sound service and cannot be rung. Only separated tags are connectable to a
   non-owner.
-- **Read info** — active. Reads GATT Device Information (manufacturer / model / firmware) and,
+- **Read info (ACTIVE)** — Reads GATT Device Information (manufacturer / model / firmware) and,
   experimentally, DULT non-owner accessory info (model / accessory category / battery) via the
   opcode+indication handshake on the DULT characteristic `8E0C0001-…`. The serial number is **not**
   readable by a non-owner: DULT (`Get_Identifier`, opcode `0x0404`) requires a physical ~10-second
@@ -142,7 +149,8 @@ After clustering:
   from AirGuard) and that recur in at least `matchThreshold` snapshots get their own section, tags
   reporting "separated from owner" first. Tags never enter cross-radio pairing (they have no Wi-Fi).
   Separated tags keep their address for about a day, so they recur across a session; tags near their
-  owner rotate about every 15 minutes, so they mostly will not.
+  owner rotate about every 15 minutes, so one tag can recur as several addresses. The report therefore
+  counts recurring tag **addresses** and states the most tags present in any one snapshot.
 - **Known devices** — clusters matching any token in `known.txt` are hidden from every section
   (a count is shown). **Learn known here** records each present device's stable identity tokens
   (`H:` hostname, `B:` BLE company+name, `M:` non-random MAC — these survive MAC rotation) plus its
@@ -153,7 +161,7 @@ After clustering:
   max last-seen across its observations) and a session count looked up from `history.txt` by token.
   After the report, the session's tokens are folded back into `history.txt` and old entries expired.
 - **Recurring identities** — clusters seen in at least `matchThreshold` snapshots are reported as the
-  high-confidence result (the signature of a device that keeps reappearing along your route).
+  high-confidence result (a device that keeps reappearing across your snapshots).
 - **Cross-radio candidates** — a separate, clearly-labelled low-confidence pass pairs a Wi-Fi cluster
   with a Bluetooth cluster when they are each other's tightest RSSI match across all shared snapshots
   and their OS families do not conflict. Ranked by signal tightness, capped. These are *leads*, not
@@ -180,13 +188,15 @@ enhancement.
 
 - `payload.sh` — the entire tool (bash; the embedded `awk` programs are written out at startup).
 - Background processes: the database collector co-process, the list renderer, and (Stage 2) the
-  `tcpdump` fingerprint sniffer. All are cleaned up on exit.
+  `tcpdump` fingerprint sniffer. All are cleaned up on exit. The Pineapple can stop a payload with a
+  hard kill that runs no clean-up, so each background loop also ends itself within seconds once the
+  main process is gone, and each launch first stops anything an earlier run left behind.
 - Working files live under `/tmp` and are removed on exit; snapshots and reports are saved under the
   loot directory for the session (`snap_NN.raw`, `labels.txt`, `identities_*.txt` and `.csv`).
 - `loot/slipperypickle/error.log` receives the payload's stderr (the Pineapple otherwise discards it).
 - The radar builds each refresh from one pass over the live feed (`liveFrame`): header statistics and
   the sorted rows come from the same read, with known devices already removed.
 - An optional auto-snapshot loop shares a lock with manual snapshots and Learn, so only one of them
-  builds records at a time.
+  builds records at a time. A manual snapshot restarts the loop's timer.
 - `tests/run_tests.sh` extracts the awk programs and the pure shell functions from `payload.sh` and
   checks them against fixed inputs.
